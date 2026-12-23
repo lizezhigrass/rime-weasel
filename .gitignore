@@ -64,3 +64,4 @@ ai_buffer/*.log
 ai_buffer/ai_buffer_state.txt
 ai_buffer/ai_buffer_caret.txt
 ai_buffer_rs/target/
+dist/
