@@ -1,0 +1,480 @@
+diff --git a/src/ui/classic/inputwindow.cpp b/src/ui/classic/inputwindow.cpp
+index d187206..6a471d9 100644
+--- a/src/ui/classic/inputwindow.cpp
++++ b/src/ui/classic/inputwindow.cpp
+@@ -8,6 +8,9 @@
+ #include <algorithm>
+ #include <cmath>
+ #include <cstddef>
++#include <unistd.h>
++#include "fcitx/event.h"
++#include "fcitx-utils/keysym.h"
+ #include <cstdint>
+ #include <functional>
+ #include <initializer_list>
+@@ -173,9 +176,196 @@ InputWindow::InputWindow(ClassicUI *parent) : parent_(parent) {
+     YGNodeInsertChild(lowerNode_.get(), candidatesNode_.get(), 1);
+ }
+ 
++
++constexpr uint32_t AI_STYLE_SHIFT = 16;
++
++uint32_t extractAiStyle(TextFormatFlags format) {
++    return (static_cast<uint32_t>(format) >> AI_STYLE_SHIFT) & 0xFu;
++}
++
++bool textHasAiStyle(const Text &text) {
++    for (size_t i = 0, e = text.size(); i < e; ++i) {
++        if (extractAiStyle(text.formatAt(i)) != 0) {
++            return true;
++        }
++    }
++    return false;
++}
++
++
++void drawPillButton(cairo_t *cr, PangoContext *ctx,
++                    const PangoFontDescription *baseFont,
++                    double x, double y, double w, double h,
++                    uint8_t br, uint8_t bg, uint8_t bb,
++                    uint8_t fr, uint8_t fg, uint8_t fb,
++                    bool hovered, bool isDark, const char *label) {
++    constexpr double kPi = 3.14159265358979323846;
++    const double r = 4.5;
++    cairo_save(cr);
++    cairo_new_sub_path(cr);
++    cairo_arc(cr, x + w - r, y + r, r, -kPi / 2.0, 0.0);
++    cairo_arc(cr, x + w - r, y + h - r, r, 0.0, kPi / 2.0);
++    cairo_arc(cr, x + r, y + h - r, r, kPi / 2.0, kPi);
++    cairo_arc(cr, x + r, y + r, r, kPi, 3.0 * kPi / 2.0);
++    cairo_close_path(cr);
++    cairo_set_source_rgb(cr, br / 255.0, bg / 255.0, bb / 255.0);
++    cairo_fill_preserve(cr);
++    if (hovered) {
++        if (isDark) cairo_set_source_rgb(cr, 0x7A / 255.0, 0xA2 / 255.0, 0xF7 / 255.0);
++        else        cairo_set_source_rgb(cr, 0x25 / 255.0, 0x63 / 255.0, 0xEB / 255.0);
++        cairo_set_line_width(cr, 1.2);
++        cairo_stroke(cr);
++    } else {
++        cairo_new_path(cr);
++    }
++
++    auto *layout = pango_layout_new(ctx);
++    auto *fd = pango_font_description_copy(baseFont);
++    auto sz = pango_font_description_get_size(fd);
++    if (sz > 0) {
++        pango_font_description_set_size(fd, static_cast<int>(sz * 0.80));
++    }
++    pango_font_description_set_weight(fd, PANGO_WEIGHT_BOLD);
++    pango_layout_set_font_description(layout, fd);
++    pango_font_description_free(fd);
++    pango_layout_set_text(layout, label, -1);
++    int tw = 0, th = 0;
++    pango_layout_get_pixel_size(layout, &tw, &th);
++    cairo_set_source_rgb(cr, fr / 255.0, fg / 255.0, fb / 255.0);
++    cairo_move_to(cr, x + (w - tw) / 2.0, y + (h - th) / 2.0);
++    pango_cairo_show_layout(cr, layout);
++    g_object_unref(layout);
++    cairo_restore(cr);
++}
++
++void drawRoundedCard(cairo_t *cr, double x, double y, double w, double h,
++                     double r, bool isDark) {
++    if (w <= 2 || h <= 2) {
++        return;
++    }
++    constexpr double kPi = 3.14159265358979323846;
++    cairo_save(cr);
++    cairo_new_sub_path(cr);
++    cairo_arc(cr, x + w - r, y + r, r, -kPi / 2.0, 0.0);
++    cairo_arc(cr, x + w - r, y + h - r, r, 0.0, kPi / 2.0);
++    cairo_arc(cr, x + r, y + h - r, r, kPi / 2.0, kPi);
++    cairo_arc(cr, x + r, y + r, r, kPi, 3.0 * kPi / 2.0);
++    cairo_close_path(cr);
++    if (isDark) {
++        cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.065);
++    } else {
++        cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.045);
++    }
++    cairo_fill_preserve(cr);
++    if (isDark) {
++        cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.13);
++    } else {
++        cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.10);
++    }
++    cairo_set_line_width(cr, 1.0);
++    cairo_stroke(cr);
++    cairo_restore(cr);
++}
++
+ void InputWindow::insertAttr(PangoAttrList *attrList, TextFormatFlags format,
+                              int start, int end, bool highlight,
+                              TextType type) const {
++    const uint32_t aiStyle = extractAiStyle(format);
++    if (aiStyle != 0) {
++        const auto baseTxt = parent_->theme().inputPanelText();
++        const double luma = 0.299 * baseTxt.redF() + 0.587 * baseTxt.greenF() +
++                            0.114 * baseTxt.blueF();
++        const bool isDark = luma > 0.5;
++        const auto scale = std::numeric_limits<uint16_t>::max();
++        auto setFg = [&](uint8_t r, uint8_t g, uint8_t b) {
++            auto *a = pango_attr_foreground_new(
++                (r / 255.0) * scale, (g / 255.0) * scale, (b / 255.0) * scale);
++            a->start_index = start;
++            a->end_index = end;
++            pango_attr_list_insert(attrList, a);
++        };
++        auto setBg = [&](uint8_t r, uint8_t g, uint8_t b) {
++            auto *a = pango_attr_background_new(
++                (r / 255.0) * scale, (g / 255.0) * scale, (b / 255.0) * scale);
++            a->start_index = start;
++            a->end_index = end;
++            pango_attr_list_insert(attrList, a);
++        };
++        auto setBold = [&]() {
++            auto *a = pango_attr_weight_new(PANGO_WEIGHT_BOLD);
++            a->start_index = start;
++            a->end_index = end;
++            pango_attr_list_insert(attrList, a);
++        };
++        auto setStrike = [&]() {
++            auto *a = pango_attr_strikethrough_new(true);
++            a->start_index = start;
++            a->end_index = end;
++            pango_attr_list_insert(attrList, a);
++        };
++        auto setUnderline = [&]() {
++            auto *a = pango_attr_underline_new(PANGO_UNDERLINE_SINGLE);
++            a->start_index = start;
++            a->end_index = end;
++            pango_attr_list_insert(attrList, a);
++        };
++
++        switch (aiStyle) {
++        case 1: // CurArrow "▸"
++            if (isDark) setFg(0xFB, 0xBF, 0x24); else setFg(0xEA, 0x58, 0x0C);
++            setBold();
++            return;
++        case 2: // DelCur: solid red pill + white bold strikethrough
++            if (isDark) { setBg(0xC9, 0x3B, 0x4E); setFg(0xFF, 0xFF, 0xFF); }
++            else        { setBg(0xDC, 0x26, 0x26); setFg(0xFF, 0xFF, 0xFF); }
++            setBold();
++            setStrike();
++            return;
++        case 3: // AddCur: solid bright green pill + inverse bold
++            if (isDark) { setBg(0x22, 0xC5, 0x5E); setFg(0x09, 0x1A, 0x0F); }
++            else        { setBg(0x16, 0xA3, 0x4A); setFg(0xFF, 0xFF, 0xFF); }
++            setBold();
++            return;
++        case 4: // DelPend: muted light-red bg + muted red strikethrough
++            if (isDark) { setBg(0x43, 0x24, 0x2B); setFg(0xD6, 0x88, 0x96); }
++            else        { setBg(0xFE, 0xE2, 0xE2); setFg(0xB9, 0x1C, 0x1C); }
++            setStrike();
++            return;
++        case 5: // AddPend: muted green fg
++            if (isDark) setFg(0x74, 0xA8, 0x63); else setFg(0x15, 0x80, 0x3D);
++            return;
++        case 6: // Accepted: green fg
++            if (isDark) setFg(0x9E, 0xCE, 0x6A); else setFg(0x15, 0x80, 0x3D);
++            return;
++        case 7: // Preedit: accent blue + underline
++            if (isDark) setFg(0x7A, 0xA2, 0xF7); else setFg(0x25, 0x63, 0xEB);
++            setUnderline();
++            return;
++        case 8: // BadgeAccent
++            if (isDark) setFg(0x7A, 0xA2, 0xF7); else setFg(0x25, 0x63, 0xEB);
++            setBold();
++            return;
++        case 9: // BadgeGreen / AiGreen
++            if (isDark) setFg(0x9E, 0xCE, 0x6A); else setFg(0x16, 0xA3, 0x4A);
++            setBold();
++            return;
++        case 10: // AiYellow
++            if (isDark) setFg(0xE0, 0xAF, 0x68); else setFg(0xB4, 0x53, 0x09);
++            setBold();
++            return;
++        case 11: // AiRed
++            if (isDark) setFg(0xF7, 0x76, 0x8E); else setFg(0xDC, 0x26, 0x26);
++            setBold();
++            return;
++        case 12: // Muted (count / ready / model label)
++            if (isDark) setFg(0x78, 0x82, 0x96); else setFg(0x6B, 0x72, 0x80);
++            return;
++        case 13: // Normal buffer text
++        default:
++            setFg(baseTxt.red(), baseTxt.green(), baseTxt.blue());
++            return;
++        }
++    }
+     if (format & TextFormatFlag::Underline) {
+         auto *attr = pango_attr_underline_new(PANGO_UNDERLINE_SINGLE);
+         attr->start_index = start;
+@@ -340,6 +530,7 @@ void InputWindow::setTextToLayout(
+ 
+ std::pair<int, int> InputWindow::update(InputContext *inputContext) {
+     hoverIndex_ = -1;
++    aiBtnHover_ = -1;
+     if ((parent_->suspended() &&
+          parent_->instance()->currentUI() != "kimpanel") ||
+         !inputContext) {
+@@ -371,8 +562,21 @@ std::pair<int, int> InputWindow::update(InputContext *inputContext) {
+     }
+ 
+     auto auxDown = instance->outputFilter(inputContext, inputPanel.auxDown());
++    aiBufferMode_ = textHasAiStyle(auxUp) || textHasAiStyle(auxDown);
+     setTextToLayout(inputContext, lowerLayout_.get(), nullptr, nullptr,
+                     {auxDown});
++    if (aiBufferMode_) {
++        pango_layout_set_width(upperLayout_.get(), 275 * PANGO_SCALE);
++        pango_layout_set_ellipsize(upperLayout_.get(), PANGO_ELLIPSIZE_END);
++        pango_layout_set_width(lowerLayout_.get(), 470 * PANGO_SCALE);
++        pango_layout_set_wrap(lowerLayout_.get(), PANGO_WRAP_WORD_CHAR);
++        pango_layout_set_spacing(lowerLayout_.get(), 3 * PANGO_SCALE);
++    } else {
++        pango_layout_set_width(upperLayout_.get(), -1);
++        pango_layout_set_ellipsize(upperLayout_.get(), PANGO_ELLIPSIZE_NONE);
++        pango_layout_set_width(lowerLayout_.get(), -1);
++        pango_layout_set_spacing(lowerLayout_.get(), 0);
++    }
+ 
+     if (auto candidateList = inputPanel.candidateList()) {
+         // Count non-placeholder candidates.
+@@ -463,9 +667,17 @@ std::pair<unsigned int, unsigned int> InputWindow::sizeHint() {
+     auto *fontDesc =
+         pango_font_description_from_string(parent_->config().font->c_str());
+     pango_context_set_font_description(context_.get(), fontDesc);
++    auto originalSize = pango_font_description_get_size(fontDesc);
++    if (aiBufferMode_ && originalSize > 0) {
++        auto *hdrDesc = pango_font_description_copy(fontDesc);
++        pango_font_description_set_size(hdrDesc, static_cast<int>(originalSize * 0.85));
++        pango_layout_set_font_description(upperLayout_.get(), hdrDesc);
++        pango_font_description_free(hdrDesc);
++    } else {
++        pango_layout_set_font_description(upperLayout_.get(), nullptr);
++    }
+     pango_layout_context_changed(upperLayout_.get());
+     pango_layout_context_changed(lowerLayout_.get());
+-    auto originalSize = pango_font_description_get_size(fontDesc);
+     auto labelSize =
+         originalSize * (*theme.inputPanel->labelTextSizeFactor / 100.0);
+     auto commentSize =
+@@ -531,6 +743,50 @@ void InputWindow::paint(cairo_t *cr, unsigned int width, unsigned int height,
+ 
+         renderLayout(cr, upperLayout_.get(), upperLeft, upperTop);
+ 
++        aiBtnRegions_.clear();
++        if (aiBufferMode_) {
++            const auto baseTxt = theme.inputPanelText();
++            const bool isDark = (0.299 * baseTxt.redF() + 0.587 * baseTxt.greenF() +
++                                 0.114 * baseTxt.blueF()) > 0.5;
++            const auto *baseFont = pango_context_get_font_description(context_.get());
++            struct BtnDef {
++                const char *label;
++                int w;
++                int action;
++                uint8_t dbr, dbg, dbb, dfr, dfg, dfb;
++                uint8_t lbr, lbg, lbb, lfr, lfg, lfb;
++            };
++            // Drawn right-to-left: ⚙ | 清空 | 上屏 | 润色 | 查错
++            const BtnDef defs[] = {
++                {"⚙",   24, 5, 0x2E,0x34,0x44, 0x7A,0xA2,0xF7, 0xE2,0xE8,0xF0, 0x25,0x63,0xEB},
++                {"清空", 38, 4, 0x2E,0x34,0x44, 0xF7,0x76,0x8E, 0xE2,0xE8,0xF0, 0xDC,0x26,0x26},
++                {"上屏", 38, 3, 0x2E,0x34,0x44, 0xE6,0xE9,0xF0, 0xE2,0xE8,0xF0, 0x1F,0x29,0x37},
++                {"润色", 38, 2, 0x22,0xC5,0x5E, 0x09,0x1A,0x0F, 0x16,0xA3,0x4A, 0xFF,0xFF,0xFF},
++                {"查错", 38, 1, 0x7A,0xA2,0xF7, 0x11,0x13,0x18, 0x25,0x63,0xEB, 0xFF,0xFF,0xFF},
++            };
++            const int btnH = std::max(20, fontHeight + 2);
++            const double btnY = upperTop + (fontHeight - btnH) / 2.0;
++            double rx = static_cast<double>(width) - *margin.marginRight - *textMargin.marginRight;
++            for (int bi = 0; bi < 5; ++bi) {
++                const auto &d = defs[bi];
++                double bx = rx - d.w;
++                Rect rr;
++                rr.setPosition(static_cast<int>(bx), static_cast<int>(btnY));
++                rr.setSize(d.w, btnH);
++                int idx = static_cast<int>(aiBtnRegions_.size());
++                aiBtnRegions_.push_back(AiHeaderBtn{rr, d.action});
++                bool hov = (aiBtnHover_ == idx);
++                if (isDark) {
++                    drawPillButton(cr, context_.get(), baseFont, bx, btnY, d.w, btnH,
++                                   d.dbr, d.dbg, d.dbb, d.dfr, d.dfg, d.dfb, hov, true, d.label);
++                } else {
++                    drawPillButton(cr, context_.get(), baseFont, bx, btnY, d.w, btnH,
++                                   d.lbr, d.lbg, d.lbb, d.lfr, d.lfg, d.lfb, hov, false, d.label);
++                }
++                rx = bx - 4.0;
++            }
++        }
++
+         PangoRectangle pos;
+         if (cursor_ >= 0) {
+             pango_layout_get_cursor_pos(upperLayout_.get(), cursor_, &pos,
+@@ -548,6 +804,16 @@ void InputWindow::paint(cairo_t *cr, unsigned int width, unsigned int height,
+ 
+     // Use yoga-based positioning for lower layout
+     if (pango_layout_get_character_count(lowerLayout_.get())) {
++        if (aiBufferMode_) {
++            float cardLeft = absolute<YGNodeLayoutGetLeft>(auxDownNode_);
++            float cardTop = absolute<YGNodeLayoutGetTop>(auxDownNode_);
++            float cardW = YGNodeLayoutGetWidth(auxDownNode_.get());
++            float cardH = YGNodeLayoutGetHeight(auxDownNode_.get());
++            const auto baseTxt = theme.inputPanelText();
++            const bool isDark = (0.299 * baseTxt.redF() + 0.587 * baseTxt.greenF() +
++                                 0.114 * baseTxt.blueF()) > 0.5;
++            drawRoundedCard(cr, cardLeft, cardTop, cardW, cardH, 6.0, isDark);
++        }
+         float lowerLeft = absolute<YGNodeLayoutGetLeft>(auxDownTextNode_);
+         float lowerTop = absolute<YGNodeLayoutGetTop>(auxDownTextNode_);
+ 
+@@ -731,6 +997,34 @@ void InputWindow::click(int x, int y) {
+     if (!inputContext) {
+         return;
+     }
++    for (const auto &btn : aiBtnRegions_) {
++        if (btn.region.contains(x, y)) {
++            if (btn.action == 5) { // ⚙ Settings
++                pid_t pid = fork();
++                if (pid == 0) {
++                    setsid();
++                    execlp("ai-buffer-settings", "ai-buffer-settings", static_cast<char *>(nullptr));
++                    _exit(127);
++                }
++                return;
++            }
++            Key k;
++            if (btn.action == 1) { // 查错 -> Ctrl+Return
++                k = Key(FcitxKey_Return, KeyState::Ctrl);
++            } else if (btn.action == 2) { // 润色 -> Alt+r
++                k = Key(FcitxKey_r, KeyState::Mod1);
++            } else if (btn.action == 3) { // 上屏 -> Ctrl+Shift+Return
++                k = Key(FcitxKey_Return, KeyStates{KeyState::Ctrl, KeyState::Shift});
++            } else if (btn.action == 4) { // 清空 -> Escape
++                k = Key(FcitxKey_Escape);
++            }
++            if (k.isValid()) {
++                KeyEvent kev(inputContext, k, false);
++                inputContext->keyEvent(kev);
++            }
++            return;
++        }
++    }
+     const auto candidateList = inputContext->inputPanel().candidateList();
+     if (!candidateList) {
+         return;
+@@ -835,6 +1129,16 @@ bool InputWindow::hover(int x, int y) {
+     needRepaint = needRepaint || nextHovered_ != nextHovered;
+     nextHovered_ = nextHovered;
+ 
++    int newAiBtnHover = -1;
++    for (int idx = 0, e = static_cast<int>(aiBtnRegions_.size()); idx < e; ++idx) {
++        if (aiBtnRegions_[idx].region.contains(x, y)) {
++            newAiBtnHover = idx;
++            break;
++        }
++    }
++    needRepaint = needRepaint || (aiBtnHover_ != newAiBtnHover);
++    aiBtnHover_ = newAiBtnHover;
++
+     needRepaint = needRepaint || oldHighlight != highlight();
+     return needRepaint;
+ }
+@@ -883,7 +1187,7 @@ void InputWindow::updateYogaLayout() {
+         YGNodeStyleSetPadding(upperNode_.get(), YGEdgeLeft,
+                               *textMargin.marginLeft);
+         YGNodeStyleSetPadding(upperNode_.get(), YGEdgeRight,
+-                              *textMargin.marginRight);
++                              *textMargin.marginRight + (aiBufferMode_ ? 205 : 0));
+         YGNodeStyleSetPadding(upperNode_.get(), YGEdgeTop,
+                               *textMargin.marginTop);
+         YGNodeStyleSetPadding(upperNode_.get(), YGEdgeBottom,
+@@ -898,26 +1202,53 @@ void InputWindow::updateYogaLayout() {
+ 
+     // Configure and add lower node if it has content
+     bool hasAuxDown = pango_layout_get_character_count(lowerLayout_.get()) > 0;
+-    bool hasLowerContent = hasAuxDown || nCandidates_ > 0;
++    bool hasLowerContent = hasAuxDown || nCandidates_ > 0 || aiBufferMode_;
+     YGNodeStyleSetDisplay(lowerNode_.get(),
+                           hasLowerContent ? YGDisplayFlex : YGDisplayNone);
+     YGNodeStyleSetDisplay(auxDownNode_.get(),
+                           hasAuxDown ? YGDisplayFlex : YGDisplayNone);
+     if (hasAuxDown) {
+-        YGNodeStyleSetPadding(auxDownNode_.get(), YGEdgeLeft,
+-                              *textMargin.marginLeft);
+-        YGNodeStyleSetPadding(auxDownNode_.get(), YGEdgeRight,
+-                              *textMargin.marginRight);
+-        YGNodeStyleSetPadding(auxDownNode_.get(), YGEdgeTop,
+-                              *textMargin.marginTop);
+-        YGNodeStyleSetPadding(auxDownNode_.get(), YGEdgeBottom,
+-                              *textMargin.marginBottom);
++        if (aiBufferMode_) {
++            YGNodeStyleSetPadding(auxDownNode_.get(), YGEdgeLeft, 10);
++            YGNodeStyleSetPadding(auxDownNode_.get(), YGEdgeRight, 10);
++            YGNodeStyleSetPadding(auxDownNode_.get(), YGEdgeTop, 7);
++            YGNodeStyleSetPadding(auxDownNode_.get(), YGEdgeBottom, 7);
++            YGNodeStyleSetMargin(auxDownNode_.get(), YGEdgeLeft, *textMargin.marginLeft);
++            YGNodeStyleSetMargin(auxDownNode_.get(), YGEdgeRight, *textMargin.marginRight);
++            YGNodeStyleSetMargin(auxDownNode_.get(), YGEdgeTop, 3);
++            YGNodeStyleSetMargin(auxDownNode_.get(), YGEdgeBottom, 5);
++        } else {
++            YGNodeStyleSetPadding(auxDownNode_.get(), YGEdgeLeft,
++                                  *textMargin.marginLeft);
++            YGNodeStyleSetPadding(auxDownNode_.get(), YGEdgeRight,
++                                  *textMargin.marginRight);
++            YGNodeStyleSetPadding(auxDownNode_.get(), YGEdgeTop,
++                                  *textMargin.marginTop);
++            YGNodeStyleSetPadding(auxDownNode_.get(), YGEdgeBottom,
++                                  *textMargin.marginBottom);
++            YGNodeStyleSetMargin(auxDownNode_.get(), YGEdgeLeft, 0);
++            YGNodeStyleSetMargin(auxDownNode_.get(), YGEdgeRight, 0);
++            YGNodeStyleSetMargin(auxDownNode_.get(), YGEdgeTop, 0);
++            YGNodeStyleSetMargin(auxDownNode_.get(), YGEdgeBottom, 0);
++        }
+ 
+         int w;
+         int h;
+         pango_layout_get_pixel_size(lowerLayout_.get(), &w, &h);
+-        YGNodeStyleSetWidth(auxDownTextNode_.get(), w);
+-        YGNodeStyleSetHeight(auxDownTextNode_.get(), fontHeight);
++        if (aiBufferMode_) {
++            YGNodeStyleSetWidth(auxDownTextNode_.get(), std::max(w, 470));
++            YGNodeStyleSetHeight(auxDownTextNode_.get(), std::max(h, fontHeight));
++        } else {
++            YGNodeStyleSetWidth(auxDownTextNode_.get(), w);
++            YGNodeStyleSetHeight(auxDownTextNode_.get(), fontHeight);
++        }
++    }
++    if (aiBufferMode_) {
++        YGNodeStyleSetFlexDirection(lowerNode_.get(), YGFlexDirectionColumn);
++        YGNodeStyleSetMinHeight(candidatesNode_.get(),
++                                fontHeight + *textMargin.marginTop + *textMargin.marginBottom + 4);
++    } else {
++        YGNodeStyleSetMinHeight(candidatesNode_.get(), YGUndefined);
+     }
+ 
+     // Add candidates node if there are candidates
+@@ -931,8 +1262,8 @@ void InputWindow::updateYogaLayout() {
+         }
+ 
+         YGNodeStyleSetFlexDirection(lowerNode_.get(),
+-                                    vertical ? YGFlexDirectionColumn
+-                                             : YGFlexDirectionRow);
++                                    (vertical || aiBufferMode_) ? YGFlexDirectionColumn
++                                                                : YGFlexDirectionRow);
+         YGNodeStyleSetFlexDirection(candidatesNode_.get(),
+                                     vertical ? YGFlexDirectionColumn
+                                              : YGFlexDirectionRow);
+diff --git a/src/ui/classic/inputwindow.h b/src/ui/classic/inputwindow.h
+index 23d5451..89b0600 100644
+--- a/src/ui/classic/inputwindow.h
++++ b/src/ui/classic/inputwindow.h
+@@ -148,6 +148,10 @@ protected:
+     std::vector<Rect> candidateRegions_;
+     TrackableObjectReference<InputContext> inputContext_;
+     bool visible_ = false;
++    bool aiBufferMode_ = false;
++    struct AiHeaderBtn { Rect region; int action; };
++    std::vector<AiHeaderBtn> aiBtnRegions_;
++    int aiBtnHover_ = -1;
+     int cursor_ = 0;
+     size_t nCandidates_ = 0;
+     bool hasPrev_ = false;

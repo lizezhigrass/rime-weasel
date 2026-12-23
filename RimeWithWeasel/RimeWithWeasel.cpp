@@ -6,11 +6,146 @@
 #include <WeaselUtility.h>
 
 #include <filesystem>
+#include <fstream>
 #include <map>
 #include <array>
 #include <vector>
 #include <regex>
 #include <rime_api.h>
+
+namespace {
+// AI Buffer unified-window bridge helpers:
+// 1) Reads %APPDATA%\Rime\lua\ai_buffer_state.txt (cached 80ms) to check pass=1
+// 2) Writes exact TSF caret rect from UpdateInputPosition to lua\ai_buffer_caret.txt
+// 3) Suppresses native Weasel candidate rendering when ai_buffer is active so our
+//    unified split-pane window replaces it with zero overlap.
+bool _IsAiBufferPassThrough() {
+  static ULONGLONG last_tick = 0;
+  static bool cached_pass = false;
+  ULONGLONG now = GetTickCount64();
+  if (now - last_tick < 80)
+    return cached_pass;
+  last_tick = now;
+  cached_pass = false;
+  try {
+    fs::path state_path = WeaselUserDataPath() / L"lua" / L"ai_buffer_state.txt";
+    std::ifstream ifs(state_path);
+    if (ifs.is_open()) {
+      std::string line;
+      std::getline(ifs, line);
+      cached_pass = (line.find("pass=1") != std::string::npos);
+    }
+  } catch (...) {
+  }
+  return cached_pass;
+}
+
+bool _IsAiBufferActive(RimeApi* api, RimeSessionId session_id) {
+  if (!api || !session_id)
+    return false;
+  if (!api->get_option(session_id, "ai_buffer"))
+    return false;
+  if (api->get_option(session_id, "ascii_mode"))
+    return false;
+  if (_IsAiBufferPassThrough())
+    return false;
+  return true;
+}
+
+void _WriteAiBufferCaretRect(RECT const& rc) {
+  if ((rc.right <= rc.left && rc.bottom <= rc.top) ||
+      rc.left < -10000 || rc.top < -10000)
+    return;
+  static RECT last_rc = {0, 0, 0, 0};
+  if (rc.left == last_rc.left && rc.top == last_rc.top &&
+      rc.right == last_rc.right && rc.bottom == last_rc.bottom)
+    return;
+  last_rc = rc;
+  try {
+    fs::path caret_path = WeaselUserDataPath() / L"lua" / L"ai_buffer_caret.txt";
+    fs::path tmp_path = caret_path;
+    tmp_path += L".tmp";
+    std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+    if (ofs.is_open()) {
+      ofs << rc.left << "," << rc.top << "," << rc.right << "," << rc.bottom
+          << "\n";
+      ofs.close();
+      MoveFileExW(tmp_path.c_str(), caret_path.c_str(),
+                  MOVEFILE_REPLACE_EXISTING);
+    }
+  } catch (...) {
+  }
+}
+
+std::string _AiJsonEscape(const char* s) {
+  if (!s)
+    return "";
+  std::string out;
+  for (const unsigned char* p = reinterpret_cast<const unsigned char*>(s); *p;
+       ++p) {
+    unsigned char c = *p;
+    if (c == '\\')
+      out += "\\\\";
+    else if (c == '"')
+      out += "\\\"";
+    else if (c == '\r')
+      out += "\\r";
+    else if (c == '\n')
+      out += "\\n";
+    else if (c == '\t')
+      out += "\\t";
+    else if (c < 0x20)
+      continue;
+    else
+      out.push_back(static_cast<char>(c));
+  }
+  return out;
+}
+
+void _WriteAiBufferPreedit(bool is_composing, RimeContext const* ctx) {
+  static std::string last_payload;
+  std::string payload;
+  if (!is_composing || !ctx) {
+    payload =
+        "{\"op\":\"preedit\",\"text\":\"\",\"cands\":[],\"sel\":0,\"page\":0,"
+        "\"has_next\":false}";
+  } else {
+    const char* pre = ctx->composition.preedit ? ctx->composition.preedit : "";
+    payload.reserve(512);
+    payload += "{\"op\":\"preedit\",\"text\":\"";
+    payload += _AiJsonEscape(pre);
+    payload += "\",\"cands\":[";
+    for (int i = 0; i < ctx->menu.num_candidates; ++i) {
+      if (i > 0)
+        payload += ",";
+      payload += "{\"t\":\"";
+      payload += _AiJsonEscape(ctx->menu.candidates[i].text);
+      payload += "\",\"c\":\"";
+      payload += _AiJsonEscape(ctx->menu.candidates[i].comment);
+      payload += "\"}";
+    }
+    payload += "],\"sel\":";
+    payload += std::to_string(ctx->menu.highlighted_candidate_index);
+    payload += ",\"page\":";
+    payload += std::to_string(ctx->menu.page_no);
+    payload += ",\"has_next\":";
+    payload += (!ctx->menu.is_last_page ? "true" : "false");
+    payload += "}";
+  }
+  if (payload == last_payload)
+    return;
+  last_payload = payload;
+  try {
+    fs::path qpath = WeaselUserDataPath() / L"lua" / L"ai_buffer_queue.jsonl";
+    std::ofstream ofs(qpath, std::ios::binary | std::ios::app);
+    if (ofs.is_open()) {
+      ofs << payload << "\n";
+      ofs.close();
+    }
+  } catch (...) {
+  }
+}
+}  // namespace
 
 #define TRANSPARENT_COLOR 0x00000000
 
@@ -368,6 +503,7 @@ void RimeWithWeaselHandler::UpdateInputPosition(RECT const& rc,
   DLOG(INFO) << "Update input position: (" << rc.left << ", " << rc.top
              << "), ipc_id = " << ipc_id
              << ", m_active_session = " << m_active_session;
+  _WriteAiBufferCaretRect(rc);
   if (m_ui)
     m_ui->UpdateInputPosition(rc);
   if (m_disabled)
@@ -543,7 +679,9 @@ void RimeWithWeaselHandler::_UpdateUI(WeaselSessionId ipc_id) {
   else
     session_status.style.client_caps &= ~INLINE_PREEDIT_CAPABLE;
 
-  if (!_ShowMessage(weasel_context, weasel_status)) {
+  if (_IsAiBufferActive(rime_api, session_id)) {
+    m_ui->Hide();
+  } else if (!_ShowMessage(weasel_context, weasel_status)) {
     m_ui->Hide();
     m_ui->Update(weasel_context, weasel_status);
   }
@@ -795,7 +933,15 @@ bool RimeWithWeaselHandler::_Respond(WeaselSessionId ipc_id, EatLine eat) {
   }
 
   RIME_STRUCT(RimeContext, ctx);
-  if (rime_api->get_context(session_id, &ctx)) {
+  bool suppress_native_ui = _IsAiBufferActive(rime_api, session_id);
+  if (suppress_native_ui) {
+    if (is_composing && rime_api->get_context(session_id, &ctx)) {
+      _WriteAiBufferPreedit(true, &ctx);
+      rime_api->free_context(&ctx);
+    } else {
+      _WriteAiBufferPreedit(false, nullptr);
+    }
+  } else if (rime_api->get_context(session_id, &ctx)) {
     bool has_candidates = ctx.menu.num_candidates > 0;
     CandidateInfo cinfo;
     if (has_candidates) {

@@ -1,0 +1,457 @@
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 0204584..794cb85 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -24,7 +24,9 @@ else()
+ endif()
+ 
+ add_fcitx5_addon(rime ${RIME_SOURCES})
+-target_link_libraries(rime ${RIME_LINK_LIBRARIES})
++target_include_directories(rime PRIVATE /usr/local/include)
++target_link_libraries(rime ${RIME_LINK_LIBRARIES} /usr/local/lib/libai_buffer_ffi.so)
++set_target_properties(rime PROPERTIES BUILD_RPATH /usr/local/lib INSTALL_RPATH /usr/local/lib)
+ install(TARGETS rime DESTINATION "${CMAKE_INSTALL_LIBDIR}/fcitx5")
+ fcitx5_translate_desktop_file(rime.conf.in rime.conf)
+ configure_file(rime-addon.conf.in.in rime-addon.conf.in)
+diff --git a/src/rimeengine.cpp b/src/rimeengine.cpp
+index cdaaa3d..0a0525f 100644
+--- a/src/rimeengine.cpp
++++ b/src/rimeengine.cpp
+@@ -11,6 +11,7 @@
+ #include <cstdint>
+ #include <cstring>
+ #include <ctime>
++#include <unistd.h>
+ #include <dirent.h>
+ #include <exception>
+ #include <fcitx-config/iniparser.h>
+@@ -225,6 +226,29 @@ RimeEngine::RimeEngine(Instance *instance)
+     schemaMenu_.addAction(&separatorAction_);
+     schemaMenu_.addAction(&deployAction_);
+     schemaMenu_.addAction(&syncAction_);
++    aiSettingsAction_.setIcon("configure");
++    aiSettingsAction_.setShortText("AI 缓存校对设置...");
++    aiSettingsAction_.connect<SimpleAction::Activated>([this](InputContext *) {
++        openAiSettings();
++    });
++    instance_->userInterfaceManager().registerAction("fcitx-rime-ai-settings", &aiSettingsAction_);
++    schemaMenu_.addAction(&aiSettingsAction_);
++    {
++        auto luaDir = StandardPaths::global().userDirectory(StandardPathsType::PkgData) / "rime" / "lua";
++        fs::makePath(luaDir);
++        aiBuf_ = ai_buf_create(luaDir.c_str());
++        if (aiBuf_) {
++            int wfd = ai_buf_wakeup_fd(aiBuf_);
++            if (wfd >= 0) {
++                aiBufWakeupEvent_ = instance_->eventLoop().addIOEvent(
++                    wfd, IOEventFlag::In,
++                    [this](EventSourceIO *, int, IOEventFlags) {
++                        onAiBufWakeup();
++                        return true;
++                    });
++            }
++        }
++    }
+     globalConfigReloadHandle_ = instance_->watchEvent(
+         EventType::GlobalConfigReloaded, EventWatcherPhase::Default,
+         [this](Event &) { refreshSessionPoolPolicy(); });
+@@ -235,6 +259,11 @@ RimeEngine::RimeEngine(Instance *instance)
+ }
+ 
+ RimeEngine::~RimeEngine() {
++    aiBufWakeupEvent_.reset();
++    if (aiBuf_) {
++        ai_buf_destroy(aiBuf_);
++        aiBuf_ = nullptr;
++    }
+     factory_.unregister();
+     try {
+         api_->finalize();
+@@ -509,6 +538,9 @@ void RimeEngine::notifyImmediately(RimeSessionId session,
+         currentKeyEventState_->session(false) != session) {
+         return;
+     }
++    if (messageValue == "!ai_buffer" && aiBuf_) {
++        ai_buf_op(aiBuf_, "toggle_off");
++    }
+     currentKeyEventState_->addChangedOption(messageValue);
+ }
+ 
+@@ -737,4 +769,36 @@ PropertyPropagatePolicy RimeEngine::getSharedStatePolicy() {
+     }
+ }
+ 
++
++void RimeEngine::openAiSettings() {
++    pid_t pid = fork();
++    if (pid == 0) {
++        setsid();
++        execlp("ai-buffer-settings", "ai-buffer-settings", static_cast<char *>(nullptr));
++        _exit(127);
++    }
++}
++
++void RimeEngine::onAiBufWakeup() {
++    if (!aiBuf_) {
++        return;
++    }
++    if (!ai_buf_drain_wakeup(aiBuf_)) {
++        return;
++    }
++    auto *ic = instance_->mostRecentInputContext();
++    if (!ic) {
++        return;
++    }
++    if (char *txt = ai_buf_take_commit(aiBuf_)) {
++        ic->commitString(txt);
++        ai_buf_free_str(txt);
++    }
++    if (instance_->inputMethod(ic) == "rime") {
++        if (auto *st = this->state(ic)) {
++            st->updateUI(ic, false);
++        }
++    }
++}
++
+ } // namespace fcitx::rime
+diff --git a/src/rimeengine.h b/src/rimeengine.h
+index a87c78b..4cc692f 100644
+--- a/src/rimeengine.h
++++ b/src/rimeengine.h
+@@ -37,6 +37,7 @@
+ #include <list>
+ #include <memory>
+ #include <rime_api.h>
++#include <ai_buffer_ffi.h>
+ #include <string>
+ #include <string_view>
+ #include <thread>
+@@ -162,6 +163,9 @@ public:
+     void allowNotification(std::string type = "");
+     const auto &schemas() const { return schemas_; }
+     const auto &optionActions() const { return optionActions_; };
++    AiBufferHandle *aiBuf() { return aiBuf_; }
++    void openAiSettings();
++    void onAiBufWakeup();
+ 
+ private:
+     static void rimeNotificationHandler(void *context, RimeSessionId session,
+@@ -201,6 +205,9 @@ private:
+     SimpleAction separatorAction_;
+     SimpleAction deployAction_;
+     SimpleAction syncAction_;
++    SimpleAction aiSettingsAction_;
++    AiBufferHandle *aiBuf_ = nullptr;
++    std::unique_ptr<EventSourceIO> aiBufWakeupEvent_;
+ 
+     RimeEngineConfig config_;
+     std::unordered_map<std::string, std::unordered_map<std::string, bool>>
+diff --git a/src/rimestate.cpp b/src/rimestate.cpp
+index 76710d1..3c9cb97 100644
+--- a/src/rimestate.cpp
++++ b/src/rimestate.cpp
+@@ -48,6 +48,68 @@ bool emptyExceptAux(const InputPanel &inputPanel) {
+            (!inputPanel.candidateList() || inputPanel.candidateList()->empty());
+ }
+ 
++
++bool shouldSkipBufferCommit(const char *text) {
++    if (!text || !text[0]) {
++        return true;
++    }
++    std::string_view sv(text);
++    return sv.starts_with("\xe2\x80\xbb") || sv.starts_with("\xe2\x97\x89") ||
++           sv.starts_with("\xe2\x94\x80");
++}
++
++struct AiPanelTexts {
++    Text auxUp;
++    Text auxDown;
++    bool inBody = false;
++};
++
++TextFormatFlags makeAiFlags(uint32_t aiStyle, TextFormatFlags fallback = TextFormatFlag::NoFlag) {
++    return fallback | static_cast<TextFormatFlag>(aiStyle << 16);
++}
++
++void aiPanelSpanCallback(const char *text, int style, void *userdata) {
++    if (!text || !text[0] || !userdata) {
++        return;
++    }
++    auto *panels = static_cast<AiPanelTexts *>(userdata);
++    if (style == 18) { // Newline switches from header (auxUp) to buffer body (auxDown)
++        panels->inBody = true;
++        return;
++    }
++    if (!panels->inBody && style >= 10) {
++        uint32_t code = 12;
++        TextFormatFlags fb = TextFormatFlag::NoFlag;
++        switch (style) {
++        case 10: code = 8; fb = TextFormatFlag::Bold; break;
++        case 11: code = 9; fb = TextFormatFlag::Bold; break;
++        case 12: code = 12; break;
++        case 13: code = 12; break;
++        case 14: code = 10; fb = TextFormatFlag::Bold; break;
++        case 15: code = 9; fb = TextFormatFlag::Bold; break;
++        case 16: code = 11; fb = TextFormatFlag::Bold; break;
++        case 17: code = 12; fb = TextFormatFlag::Italic; break;
++        default: code = 12; break;
++        }
++        panels->auxUp.append(text, makeAiFlags(code, fb));
++        return;
++    }
++    panels->inBody = true;
++    uint32_t code = 13;
++    TextFormatFlags fb = TextFormatFlag::NoFlag;
++    switch (style) {
++    case 1: code = 1; fb = TextFormatFlags{TextFormatFlag::Bold, TextFormatFlag::HighLight}; break;
++    case 2: code = 2; fb = TextFormatFlags{TextFormatFlag::Strike, TextFormatFlag::Bold}; break;
++    case 3: code = 3; fb = TextFormatFlags{TextFormatFlag::HighLight, TextFormatFlag::Bold}; break;
++    case 4: code = 4; fb = TextFormatFlag::Strike; break;
++    case 5: code = 5; fb = TextFormatFlag::Underline; break;
++    case 6: code = 6; fb = TextFormatFlag::Bold; break;
++    case 7: code = 7; fb = TextFormatFlag::Underline; break;
++    default: code = 13; fb = TextFormatFlag::NoFlag; break;
++    }
++    panels->auxDown.append(text, makeAiFlags(code, fb));
++}
++
+ } // namespace
+ 
+ RimeState::RimeState(RimeEngine *engine, InputContext &ic)
+@@ -153,6 +215,45 @@ void RimeState::selectSchema(const std::string &schema) {
+     api->select_schema(session(), schema.data());
+ }
+ 
++
++bool RimeState::isAiBufferActive() {
++    auto *h = engine_->aiBuf();
++    auto *api = engine_->api();
++    if (!h || !api || api->is_maintenance_mode()) {
++        return false;
++    }
++    auto s = this->session(false);
++    if (!s) {
++        return false;
++    }
++    return api->get_option(s, "ai_buffer") && !api->get_option(s, RIME_ASCII_MODE);
++}
++
++bool RimeState::isRimeComposing(RimeSessionId s) {
++    auto *api = engine_->api();
++    if (!api || !s) {
++        return false;
++    }
++    RIME_STRUCT(RimeStatus, st);
++    bool comp = false;
++    if (api->get_status(s, &st)) {
++        comp = !!st.is_composing;
++        api->free_status(&st);
++    }
++    return comp;
++}
++
++void RimeState::flushAiCommit(InputContext *ic) {
++    auto *h = engine_->aiBuf();
++    if (!h || !ic) {
++        return;
++    }
++    if (char *s = ai_buf_take_commit(h)) {
++        ic->commitString(s);
++        ai_buf_free_str(s);
++    }
++}
++
+ void RimeState::keyEvent(KeyEvent &event) {
+     changedOptions_.clear();
+     auto *ic = event.inputContext();
+@@ -196,6 +297,82 @@ void RimeState::keyEvent(KeyEvent &event) {
+         // IBUS_RELEASE_MASK
+         intStates |= (1 << 30);
+     }
++    bool aiActive = isAiBufferActive();
++    bool emergencyRaw = false;
++    if (aiActive && !event.isRelease()) {
++        auto *h = engine_->aiBuf();
++        bool composing = isRimeComposing(session);
++        bool ctrl = states.test(KeyState::Ctrl);
++        bool alt = states.test(KeyState::Mod1);
++        bool shift = states.test(KeyState::Shift);
++        auto sym = event.rawKey().sym();
++
++        if (!composing && ai_buf_has_buf(h)) {
++            const char *op = nullptr;
++            if (!ctrl && !alt && !shift && sym == FcitxKey_Escape) {
++                op = "clear";
++            } else if (!ctrl && !alt && !shift && sym == FcitxKey_BackSpace) {
++                op = "backspace";
++            } else if (ctrl && !alt && !shift && sym == FcitxKey_BackSpace) {
++                op = "backspace_word";
++            } else if (!ctrl && !alt && !shift && sym == FcitxKey_Tab && ai_buf_has_pend(h)) {
++                op = "buf_tab";
++            } else if (!ctrl && !alt && (sym == FcitxKey_ISO_Left_Tab || (shift && sym == FcitxKey_Tab)) && ai_buf_has_pend(h)) {
++                op = "buf_shift_tab";
++            } else if (!ctrl && !alt && !shift && sym == FcitxKey_space) {
++                op = "buf_space";
++            } else if (sym == FcitxKey_Return || sym == FcitxKey_KP_Enter) {
++                if (!ctrl && !alt && !shift) {
++                    op = "buf_enter";
++                } else if (ctrl && !alt && !shift) {
++                    op = "check";
++                } else if (ctrl && shift && !alt) {
++                    op = "commit_raw";
++                }
++            } else if (alt && !ctrl && !shift) {
++                if (sym == FcitxKey_y || sym == FcitxKey_Y) op = "ai_accept";
++                else if (sym == FcitxKey_n || sym == FcitxKey_N) op = "ai_skip";
++                else if (sym == FcitxKey_a || sym == FcitxKey_A) op = "ai_accept_all";
++                else if (sym == FcitxKey_p || sym == FcitxKey_P) op = "ai_toggle_polish";
++                else if (sym == FcitxKey_r || sym == FcitxKey_R) op = "polish";
++                else if (sym == FcitxKey_Left) op = "ai_prev";
++                else if (sym == FcitxKey_Right) op = "ai_next";
++            }
++            if (op) {
++                ai_buf_op(h, op);
++                event.filterAndAccept();
++                flushAiCommit(ic);
++                updateUI(ic, false);
++                return;
++            }
++            // Buffer direct digits so they stay in order with buffered Chinese text
++            if (!ctrl && !alt && !shift && sym >= FcitxKey_0 && sym <= FcitxKey_9) {
++                char dg[2] = {static_cast<char>('0' + (sym - FcitxKey_0)), '\0'};
++                ai_buf_append(h, dg, false);
++                event.filterAndAccept();
++                updateUI(ic, false);
++                return;
++            }
++        } else if (composing) {
++            if (ctrl && shift && !alt && (sym == FcitxKey_Return || sym == FcitxKey_KP_Enter)) {
++                emergencyRaw = true;
++            } else if (ctrl && !alt && !shift && (sym == FcitxKey_Return || sym == FcitxKey_KP_Enter)) {
++                RIME_STRUCT(RimeContext, ctx);
++                if (api->get_context(session, &ctx)) {
++                    if (ctx.commit_text_preview && !shouldSkipBufferCommit(ctx.commit_text_preview)) {
++                        ai_buf_append(h, ctx.commit_text_preview, true);
++                        api->free_context(&ctx);
++                        api->clear_composition(session);
++                        event.filterAndAccept();
++                        updateUI(ic, false);
++                        return;
++                    }
++                    api->free_context(&ctx);
++                }
++            }
++        }
++    }
++
+     if (!composeResult.empty()) {
+         event.filterAndAccept();
+         auto length = utf8::lengthValidated(composeResult);
+@@ -222,10 +399,15 @@ void RimeState::keyEvent(KeyEvent &event) {
+ 
+     RIME_STRUCT(RimeCommit, commit);
+     if (api->get_commit(session, &commit)) {
+-        ic->commitString(commit.text);
++        if (isAiBufferActive() && !emergencyRaw && !shouldSkipBufferCommit(commit.text)) {
++            ai_buf_append(engine_->aiBuf(), commit.text, false);
++        } else {
++            ic->commitString(commit.text);
++        }
+         api->free_commit(&commit);
+         engine_->instance()->resetCompose(ic);
+     }
++    flushAiCommit(ic);
+ 
+     updateUI(ic, event.isRelease());
+     if (!event.isRelease() && !lastSchema.empty() &&
+@@ -252,9 +434,14 @@ void RimeState::selectCandidate(InputContext *inputContext, int idx,
+     }
+     RIME_STRUCT(RimeCommit, commit);
+     if (api->get_commit(session, &commit)) {
+-        inputContext->commitString(commit.text);
++        if (isAiBufferActive() && !shouldSkipBufferCommit(commit.text)) {
++            ai_buf_append(engine_->aiBuf(), commit.text, false);
++        } else {
++            inputContext->commitString(commit.text);
++        }
+         api->free_commit(&commit);
+     }
++    flushAiCommit(inputContext);
+     updateUI(inputContext, false);
+ }
+ 
+@@ -341,6 +528,11 @@ Text preeditFromRimeContext(const RimeContext &context, TextFormatFlags flag,
+ }
+ 
+ void RimeState::updatePreedit(InputContext *ic, const RimeContext &context) {
++    if (isAiBufferActive()) {
++        ic->inputPanel().setPreedit(Text());
++        ic->inputPanel().setClientPreedit(Text());
++        return;
++    }
+     PreeditMode mode = ic->capabilityFlags().test(CapabilityFlag::Preedit)
+                            ? *engine_->config().preeditMode
+                            : PreeditMode::No;
+@@ -389,6 +581,7 @@ void RimeState::updateUI(InputContext *ic, bool keyRelease) {
+         inputPanel.reset();
+     }
+     bool oldEmptyExceptAux = emptyExceptAux(inputPanel);
++    std::string livePreeditStr;
+ 
+     do {
+         auto *api = engine_->api();
+@@ -405,6 +598,9 @@ void RimeState::updateUI(InputContext *ic, bool keyRelease) {
+             break;
+         }
+ 
++        if (context.composition.length > 0 && context.composition.preedit) {
++            livePreeditStr.assign(context.composition.preedit, context.composition.length);
++        }
+         updatePreedit(ic, context);
+ 
+         if (context.menu.num_candidates) {
+@@ -432,7 +628,28 @@ void RimeState::updateUI(InputContext *ic, bool keyRelease) {
+         ic->updateUserInterface(UserInterfaceComponent::StatusArea);
+     }
+ 
+-    if (!keyRelease || !oldEmptyExceptAux || !newEmptyExceptAux) {
++    bool aiVisible = false;
++    if (isAiBufferActive() && (ai_buf_is_visible(engine_->aiBuf()) || !livePreeditStr.empty())) {
++        AiPanelTexts panels;
++        ai_buf_emit_panel(engine_->aiBuf(), &aiPanelSpanCallback, &panels);
++        if (!livePreeditStr.empty() && panels.auxUp.size() > 0 &&
++            panels.auxUp.stringAt(0) == "● 缓冲中") {
++            Text fixedHdr;
++            fixedHdr.append("● 输入中", panels.auxUp.formatAt(0));
++            for (size_t i = 1; i < panels.auxUp.size(); ++i) {
++                fixedHdr.append(panels.auxUp.stringAt(i), panels.auxUp.formatAt(i));
++            }
++            panels.auxUp = std::move(fixedHdr);
++        }
++        if (!livePreeditStr.empty()) {
++            panels.auxDown.append(livePreeditStr, makeAiFlags(7, TextFormatFlag::Underline));
++        }
++        inputPanel.setAuxUp(std::move(panels.auxUp));
++        inputPanel.setAuxDown(std::move(panels.auxDown));
++        aiVisible = true;
++    }
++
++    if (aiVisible || !keyRelease || !oldEmptyExceptAux || !newEmptyExceptAux) {
+         ic->updateUserInterface(UserInterfaceComponent::InputPanel);
+     }
+ }
+diff --git a/src/rimestate.h b/src/rimestate.h
+index 4c6b2f6..4ab15cb 100644
+--- a/src/rimestate.h
++++ b/src/rimestate.h
+@@ -59,6 +59,9 @@ public:
+ 
+ private:
+     void maybeSyncProgramNameToSession();
++    bool isAiBufferActive();
++    bool isRimeComposing(RimeSessionId session);
++    void flushAiCommit(InputContext *ic);
+     std::vector<std::string> snapshotOptions(const std::string &schema);
+ 
+     std::string lastMode_;

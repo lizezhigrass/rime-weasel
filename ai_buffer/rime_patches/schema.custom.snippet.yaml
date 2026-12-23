@@ -1,0 +1,12 @@
+# 将以下片段合并到你的方案补丁文件（例如 wanxiang_pro.custom.yaml）的 patch: 下
+patch:
+  key_binder/bindings/+:
+    - { when: always, accept: "Control+Shift+A", toggle: ai_buffer }
+    - { when: always, accept: "Control+Shift+a", toggle: ai_buffer }
+
+  switches/+:
+    - name: ai_buffer
+      states: [ 校对关, 校对开 ]
+      reset: 0
+
+  "engine/processors/@before 0": lua_processor@*ai_buffer

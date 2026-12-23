@@ -1,0 +1,4 @@
+# 将以下片段合并到 default.custom.yaml 的 patch: 下，使开关状态跨会话持久化
+patch:
+  switcher/save_options/+:
+    - ai_buffer

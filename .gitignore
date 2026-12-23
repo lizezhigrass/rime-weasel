@@ -57,3 +57,12 @@ arm64x_wrapper/*.dll
 arm64x_wrapper/*.ime
 arm64x_wrapper/*.lib
 arm64x_wrapper/*.exp
+/lib*/*.exp
+ai_buffer/ai_buffer_config.json
+ai_buffer/*.jsonl
+ai_buffer/*.pid
+ai_buffer/*.log
+ai_buffer/ai_buffer_state.txt
+ai_buffer/ai_buffer_caret.txt
+ai_buffer_rs/target/
+dist/
