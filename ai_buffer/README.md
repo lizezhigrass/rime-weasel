@@ -12,11 +12,21 @@
 2. **Rime Lua 拦截器**（`ai_buffer/ai_buffer.lua`）
    - 挂载于 `engine/processors/@before 0`，通过 `<0.1ms` 非阻塞文件追加与守护进程通信。
    - 候选态完整继承 Rime 原有选词/翻页/删字行为；非候选态接管标点、退格、空格/回车/Tab/Esc 审校交互。
-3. **独立 Python 后台守护进程**（`ai_buffer/ai_buffer_daemon.py`，纯 Python 3.11+ 标准库，零第三方依赖）
-   - 统一单窗口：顶部精简状态栏 + 缓冲区内联 diff（当前项 `▸` 琥珀箭头 + 红底白字删除线 + 绿底实心反色建议胶囊；其余项低调淡红/淡绿）+ 固定高度候选条（候选↔非候选 0px 零跳动）。
-   - 紧贴光标（6px 间距）+ 25ms 新光标自动吸附。
-   - HTTP/HTTPS 长连接复用池 + 后台 TLS 预热；支持独立模型库管理、查错/润色分别指定模型与思考深度；内置深色 / 纯黑 (OLED) / 浅色三套实时主题。
-   - 可配置标点自动后台触发查错（不打断继续打字），自适应去重（已查过的句末文本不重复请求）。
+3. **零依赖 Rust 原生后台守护进程（推荐）**（`ai_buffer_rs/` → 单文件 `ai_buffer_daemon.exe`，约 **888 KB**，静态 CRT，仅依赖 Windows 系统内置 DLL，**目标电脑无需安装 Python / VC++ 运行库**）
+   - 拆分为两个 crate：
+     - `crates/ai-buffer-core`：100% 跨平台核心库（配置/模型库、HTTP Keep-Alive + TLS 连接池、Unicode 字符级 Diff 对齐、状态机、IPC 协议），后续可直接复用于 Linux `fcitx5`。
+     - `crates/ai-buffer-win`：Windows 原生 Per-Monitor DPI v2 双缓冲浮窗 + 原生设置窗 + 系统托盘图标（双击托盘图标打开设置，右键可切主题/退出）。
+   - 同时保留旧版 `ai_buffer/ai_buffer_daemon.py` 作为 Python 参考实现。
+
+### 编译零依赖 `ai_buffer_daemon.exe`
+
+```powershell
+cd ai_buffer_rs
+cargo build --release --workspace
+# 产出单文件：ai_buffer_rs\target\release\ai_buffer_daemon.exe (~888 KB)
+```
+
+目标 Windows 电脑只需将 `ai_buffer_daemon.exe`、`ai_buffer.lua`、`start_ai_buffer.vbs`、`open_ai_buffer_settings.vbs`、`install_ai_buffer_startup.bat` 和配置放入 `%APPDATA%\Rime\lua\`，运行 `install_ai_buffer_startup.bat` 即可，**完全免装 Python**！
 
 ## 快捷键说明
 
