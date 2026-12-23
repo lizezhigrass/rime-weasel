@@ -1,0 +1,49 @@
+{
+  "theme": "dark",
+  "models": [
+    {
+      "id": "m_gemini",
+      "name": "Gemini (OpenAI 兼容)",
+      "api_base": "https://generativelanguage.googleapis.com/v1beta/openai",
+      "model": "gemini-2.5-flash",
+      "api_key": "",
+      "api_key_env": "AI_BUFFER_API_KEY",
+      "timeout_sec": 15.0,
+      "temperature": 0.1,
+      "default_reasoning": "none"
+    },
+    {
+      "id": "m_deepseek",
+      "name": "DeepSeek Chat",
+      "api_base": "https://api.deepseek.com/v1",
+      "model": "deepseek-chat",
+      "api_key": "",
+      "api_key_env": "DEEPSEEK_API_KEY",
+      "timeout_sec": 15.0,
+      "temperature": 0.1,
+      "default_reasoning": "default"
+    }
+  ],
+  "active_check_model_id": "m_gemini",
+  "active_polish_model_id": "",
+  "check_reasoning_effort": "none",
+  "polish_reasoning_effort": "default",
+  "min_chars_for_ai": 3,
+  "sentence_end_chars": "。！？，；!?,;",
+  "auto_check_on_sentence_end": true,
+  "auto_commit_when_no_issues": true,
+  "follow_caret": true,
+  "mock_mode_when_no_key": true,
+  "commit_method": "clipboard",
+  "buffered_enter_action": "commit",
+  "excluded_processes": [
+    "cmd.exe",
+    "powershell.exe",
+    "pwsh.exe",
+    "WindowsTerminal.exe",
+    "KeePass.exe",
+    "KeePassXC.exe",
+    "1Password.exe",
+    "Bitwarden.exe"
+  ]
+}
