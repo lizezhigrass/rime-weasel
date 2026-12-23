@@ -1,0 +1,13 @@
+[package]
+name = "ai-buffer-ffi"
+version = "0.1.0"
+edition = "2021"
+description = "C FFI shared library wrapping ai-buffer-core for Linux fcitx5-rime and cross-platform IME frontends"
+
+[lib]
+name = "ai_buffer_ffi"
+crate-type = ["cdylib"]
+
+[dependencies]
+ai-buffer-core = { path = "../ai-buffer-core" }
+libc = "0.2"
