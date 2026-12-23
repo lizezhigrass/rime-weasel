@@ -380,7 +380,7 @@ impl AppController {
                 if self.state.draft_editing {
                     self.exit_draft_edit(false, true);
                 }
-                if let Some(a) = self.state.start_ai("check", false) {
+                if let Some(a) = self.state.start_ai(&self.cfg, "check", false, false) {
                     self.execute_actions(vec![a]);
                 }
             }
@@ -388,7 +388,7 @@ impl AppController {
                 if self.state.draft_editing {
                     self.exit_draft_edit(false, true);
                 }
-                if let Some(a) = self.state.start_ai("polish", false) {
+                if let Some(a) = self.state.start_ai(&self.cfg, "polish", false, false) {
                     self.execute_actions(vec![a]);
                 }
             }
@@ -545,7 +545,7 @@ fn main() {
                     if app.cfg.buffered_enter_action == "check"
                         && BufferState::has_enough_chars(&app.cfg, &app.state.buffer_text)
                     {
-                        if let Some(a) = app.state.start_ai("check", false) {
+                        if let Some(a) = app.state.start_ai(&app.cfg, "check", false, true) {
                             app.execute_actions(vec![a]);
                         }
                     } else if let Some(a) = app.state.commit_raw_now() {
@@ -555,7 +555,7 @@ fn main() {
                 }
                 WM_APP_EDIT_CHECK => {
                     app.exit_draft_edit(false, true);
-                    if let Some(a) = app.state.start_ai("check", false) {
+                    if let Some(a) = app.state.start_ai(&app.cfg, "check", false, false) {
                         app.execute_actions(vec![a]);
                     }
                     continue;

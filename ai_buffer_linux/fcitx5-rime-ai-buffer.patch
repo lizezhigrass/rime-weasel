@@ -147,10 +147,10 @@ index a87c78b..4cc692f 100644
      RimeEngineConfig config_;
      std::unordered_map<std::string, std::unordered_map<std::string, bool>>
 diff --git a/src/rimestate.cpp b/src/rimestate.cpp
-index 76710d1..ae54139 100644
+index 76710d1..3c9cb97 100644
 --- a/src/rimestate.cpp
 +++ b/src/rimestate.cpp
-@@ -48,6 +48,61 @@ bool emptyExceptAux(const InputPanel &inputPanel) {
+@@ -48,6 +48,68 @@ bool emptyExceptAux(const InputPanel &inputPanel) {
             (!inputPanel.candidateList() || inputPanel.candidateList()->empty());
  }
  
@@ -164,55 +164,62 @@ index 76710d1..ae54139 100644
 +           sv.starts_with("\xe2\x94\x80");
 +}
 +
++struct AiPanelTexts {
++    Text auxUp;
++    Text auxDown;
++    bool inBody = false;
++};
++
++TextFormatFlags makeAiFlags(uint32_t aiStyle, TextFormatFlags fallback = TextFormatFlag::NoFlag) {
++    return fallback | static_cast<TextFormatFlag>(aiStyle << 16);
++}
++
 +void aiPanelSpanCallback(const char *text, int style, void *userdata) {
 +    if (!text || !text[0] || !userdata) {
 +        return;
 +    }
-+    auto *aux = static_cast<Text *>(userdata);
-+    TextFormatFlags flags = TextFormatFlag::NoFlag;
-+    switch (style) {
-+    case 1: // CurArrow "▸"
-+        flags = TextFormatFlags{TextFormatFlag::Bold, TextFormatFlag::HighLight};
-+        break;
-+    case 2: // DelCur (active original)
-+        flags = TextFormatFlags{TextFormatFlag::Strike, TextFormatFlag::Bold};
-+        break;
-+    case 3: // AddCur (active suggestion)
-+        flags = TextFormatFlags{TextFormatFlag::HighLight, TextFormatFlag::Bold};
-+        break;
-+    case 4: // DelPend (other original)
-+        flags = TextFormatFlag::Strike;
-+        break;
-+    case 5: // AddPend (other suggestion)
-+        flags = TextFormatFlag::Underline;
-+        break;
-+    case 6: // Accepted
-+        flags = TextFormatFlag::Bold;
-+        break;
-+    case 7: // Preedit
-+        flags = TextFormatFlag::Underline;
-+        break;
-+    case 10: // BadgeAccent
-+    case 11: // BadgeGreen
-+    case 14: // AiYellow
-+    case 15: // AiGreen
-+    case 16: // AiRed
-+        flags = TextFormatFlag::Bold;
-+        break;
-+    case 17: // ModelHint
-+        flags = TextFormatFlag::Italic;
-+        break;
-+    default:
-+        flags = TextFormatFlag::NoFlag;
-+        break;
++    auto *panels = static_cast<AiPanelTexts *>(userdata);
++    if (style == 18) { // Newline switches from header (auxUp) to buffer body (auxDown)
++        panels->inBody = true;
++        return;
 +    }
-+    aux->append(text, flags);
++    if (!panels->inBody && style >= 10) {
++        uint32_t code = 12;
++        TextFormatFlags fb = TextFormatFlag::NoFlag;
++        switch (style) {
++        case 10: code = 8; fb = TextFormatFlag::Bold; break;
++        case 11: code = 9; fb = TextFormatFlag::Bold; break;
++        case 12: code = 12; break;
++        case 13: code = 12; break;
++        case 14: code = 10; fb = TextFormatFlag::Bold; break;
++        case 15: code = 9; fb = TextFormatFlag::Bold; break;
++        case 16: code = 11; fb = TextFormatFlag::Bold; break;
++        case 17: code = 12; fb = TextFormatFlag::Italic; break;
++        default: code = 12; break;
++        }
++        panels->auxUp.append(text, makeAiFlags(code, fb));
++        return;
++    }
++    panels->inBody = true;
++    uint32_t code = 13;
++    TextFormatFlags fb = TextFormatFlag::NoFlag;
++    switch (style) {
++    case 1: code = 1; fb = TextFormatFlags{TextFormatFlag::Bold, TextFormatFlag::HighLight}; break;
++    case 2: code = 2; fb = TextFormatFlags{TextFormatFlag::Strike, TextFormatFlag::Bold}; break;
++    case 3: code = 3; fb = TextFormatFlags{TextFormatFlag::HighLight, TextFormatFlag::Bold}; break;
++    case 4: code = 4; fb = TextFormatFlag::Strike; break;
++    case 5: code = 5; fb = TextFormatFlag::Underline; break;
++    case 6: code = 6; fb = TextFormatFlag::Bold; break;
++    case 7: code = 7; fb = TextFormatFlag::Underline; break;
++    default: code = 13; fb = TextFormatFlag::NoFlag; break;
++    }
++    panels->auxDown.append(text, makeAiFlags(code, fb));
 +}
 +
  } // namespace
  
  RimeState::RimeState(RimeEngine *engine, InputContext &ic)
-@@ -153,6 +208,45 @@ void RimeState::selectSchema(const std::string &schema) {
+@@ -153,6 +215,45 @@ void RimeState::selectSchema(const std::string &schema) {
      api->select_schema(session(), schema.data());
  }
  
@@ -258,7 +265,7 @@ index 76710d1..ae54139 100644
  void RimeState::keyEvent(KeyEvent &event) {
      changedOptions_.clear();
      auto *ic = event.inputContext();
-@@ -196,6 +290,82 @@ void RimeState::keyEvent(KeyEvent &event) {
+@@ -196,6 +297,82 @@ void RimeState::keyEvent(KeyEvent &event) {
          // IBUS_RELEASE_MASK
          intStates |= (1 << 30);
      }
@@ -341,7 +348,7 @@ index 76710d1..ae54139 100644
      if (!composeResult.empty()) {
          event.filterAndAccept();
          auto length = utf8::lengthValidated(composeResult);
-@@ -222,10 +392,15 @@ void RimeState::keyEvent(KeyEvent &event) {
+@@ -222,10 +399,15 @@ void RimeState::keyEvent(KeyEvent &event) {
  
      RIME_STRUCT(RimeCommit, commit);
      if (api->get_commit(session, &commit)) {
@@ -358,7 +365,7 @@ index 76710d1..ae54139 100644
  
      updateUI(ic, event.isRelease());
      if (!event.isRelease() && !lastSchema.empty() &&
-@@ -252,9 +427,14 @@ void RimeState::selectCandidate(InputContext *inputContext, int idx,
+@@ -252,9 +434,14 @@ void RimeState::selectCandidate(InputContext *inputContext, int idx,
      }
      RIME_STRUCT(RimeCommit, commit);
      if (api->get_commit(session, &commit)) {
@@ -374,29 +381,59 @@ index 76710d1..ae54139 100644
      updateUI(inputContext, false);
  }
  
-@@ -341,6 +521,12 @@ Text preeditFromRimeContext(const RimeContext &context, TextFormatFlags flag,
+@@ -341,6 +528,11 @@ Text preeditFromRimeContext(const RimeContext &context, TextFormatFlags flag,
  }
  
  void RimeState::updatePreedit(InputContext *ic, const RimeContext &context) {
 +    if (isAiBufferActive()) {
-+        ic->inputPanel().setPreedit(preeditFromRimeContext(
-+            context, TextFormatFlag::Underline, TextFormatFlag::HighLight));
++        ic->inputPanel().setPreedit(Text());
 +        ic->inputPanel().setClientPreedit(Text());
 +        return;
 +    }
      PreeditMode mode = ic->capabilityFlags().test(CapabilityFlag::Preedit)
                             ? *engine_->config().preeditMode
                             : PreeditMode::No;
-@@ -432,7 +618,15 @@ void RimeState::updateUI(InputContext *ic, bool keyRelease) {
+@@ -389,6 +581,7 @@ void RimeState::updateUI(InputContext *ic, bool keyRelease) {
+         inputPanel.reset();
+     }
+     bool oldEmptyExceptAux = emptyExceptAux(inputPanel);
++    std::string livePreeditStr;
+ 
+     do {
+         auto *api = engine_->api();
+@@ -405,6 +598,9 @@ void RimeState::updateUI(InputContext *ic, bool keyRelease) {
+             break;
+         }
+ 
++        if (context.composition.length > 0 && context.composition.preedit) {
++            livePreeditStr.assign(context.composition.preedit, context.composition.length);
++        }
+         updatePreedit(ic, context);
+ 
+         if (context.menu.num_candidates) {
+@@ -432,7 +628,28 @@ void RimeState::updateUI(InputContext *ic, bool keyRelease) {
          ic->updateUserInterface(UserInterfaceComponent::StatusArea);
      }
  
 -    if (!keyRelease || !oldEmptyExceptAux || !newEmptyExceptAux) {
 +    bool aiVisible = false;
-+    if (isAiBufferActive() && ai_buf_is_visible(engine_->aiBuf())) {
-+        Text auxUp;
-+        ai_buf_emit_panel(engine_->aiBuf(), &aiPanelSpanCallback, &auxUp);
-+        inputPanel.setAuxUp(std::move(auxUp));
++    if (isAiBufferActive() && (ai_buf_is_visible(engine_->aiBuf()) || !livePreeditStr.empty())) {
++        AiPanelTexts panels;
++        ai_buf_emit_panel(engine_->aiBuf(), &aiPanelSpanCallback, &panels);
++        if (!livePreeditStr.empty() && panels.auxUp.size() > 0 &&
++            panels.auxUp.stringAt(0) == "● 缓冲中") {
++            Text fixedHdr;
++            fixedHdr.append("● 输入中", panels.auxUp.formatAt(0));
++            for (size_t i = 1; i < panels.auxUp.size(); ++i) {
++                fixedHdr.append(panels.auxUp.stringAt(i), panels.auxUp.formatAt(i));
++            }
++            panels.auxUp = std::move(fixedHdr);
++        }
++        if (!livePreeditStr.empty()) {
++            panels.auxDown.append(livePreeditStr, makeAiFlags(7, TextFormatFlag::Underline));
++        }
++        inputPanel.setAuxUp(std::move(panels.auxUp));
++        inputPanel.setAuxDown(std::move(panels.auxDown));
 +        aiVisible = true;
 +    }
 +

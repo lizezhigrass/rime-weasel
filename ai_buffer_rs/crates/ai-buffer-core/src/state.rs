@@ -80,6 +80,7 @@ pub struct BufferState {
     pub last_checked_text: String,
     pub in_flight_text: String,
     pub recheck_pending: bool,
+    pub auto_commit_on_clean: bool,
 
     pub issues: Vec<Issue>,
     pub issue_idx: usize,
@@ -107,6 +108,7 @@ impl Default for BufferState {
             last_checked_text: String::new(),
             in_flight_text: String::new(),
             recheck_pending: false,
+            auto_commit_on_clean: false,
             issues: Vec::new(),
             issue_idx: 0,
             polished_text: String::new(),
@@ -209,7 +211,7 @@ impl BufferState {
                 }
             }
             IpcEvent::BufSpace => {
-                actions.extend(self.handle_buffer_space());
+                actions.extend(self.handle_buffer_space(cfg));
             }
             IpcEvent::BufEnter | IpcEvent::Enter => {
                 actions.extend(self.handle_buffer_enter());
@@ -227,14 +229,14 @@ impl BufferState {
             }
             IpcEvent::Check => {
                 if !self.buffer_text.is_empty() && !self.ai_busy {
-                    if let Some(a) = self.start_ai("check", false) {
+                    if let Some(a) = self.start_ai(cfg, "check", false, false) {
                         actions.push(a);
                     }
                 }
             }
             IpcEvent::Polish => {
                 if !self.buffer_text.is_empty() && !self.ai_busy {
-                    if let Some(a) = self.start_ai("polish", false) {
+                    if let Some(a) = self.start_ai(cfg, "polish", false, false) {
                         actions.push(a);
                     }
                 }
@@ -249,7 +251,7 @@ impl BufferState {
                 self.inline_accept_all();
             }
             IpcEvent::AiTogglePolish => {
-                if let Some(a) = self.inline_toggle_polish() {
+                if let Some(a) = self.inline_toggle_polish(cfg) {
                     actions.push(a);
                 }
             }
@@ -291,12 +293,22 @@ impl BufferState {
             }
             return None;
         }
-        self.start_ai("check", true)
+        self.start_ai(cfg, "check", true, false)
     }
 
-    pub fn start_ai(&mut self, task: &str, is_auto: bool) -> Option<BufferAction> {
+    pub fn start_ai(
+        &mut self,
+        cfg: &Config,
+        task: &str,
+        is_auto: bool,
+        auto_commit_on_clean: bool,
+    ) -> Option<BufferAction> {
         let snapshot = self.buffer_text.clone();
         if snapshot.trim().is_empty() {
+            return None;
+        }
+        // Hard guard: NEVER trigger AI check/polish when text has fewer chars than min_chars_for_ai
+        if !Self::has_enough_chars(cfg, &snapshot) {
             return None;
         }
         if is_auto && task == "check" {
@@ -312,6 +324,7 @@ impl BufferState {
         self.in_flight_text = snapshot.clone();
         self.ai_error.clear();
         self.recheck_pending = false;
+        self.auto_commit_on_clean = auto_commit_on_clean;
         Some(BufferAction::TriggerAi {
             gen: self.ai_gen,
             snapshot,
@@ -332,6 +345,8 @@ impl BufferState {
         if gen != self.ai_gen {
             return actions;
         }
+        let commit_on_clean = self.auto_commit_on_clean;
+        self.auto_commit_on_clean = false;
         self.ai_busy = false;
         self.in_flight_text.clear();
 
@@ -371,6 +386,19 @@ impl BufferState {
             .collect();
         self.issue_idx = 0;
 
+        // If check was triggered by Space and found 0 issues (and user hasn't appended more text),
+        // auto-commit immediately!
+        if commit_on_clean
+            && task == "check"
+            && self.issues.is_empty()
+            && self.buffer_text == snapshot
+        {
+            if let Some(a) = self.commit_raw_now() {
+                actions.push(a);
+            }
+            return actions;
+        }
+
         if self.recheck_pending
             && self.buffer_text != snapshot
             && Self::has_enough_chars(cfg, &self.buffer_text)
@@ -381,19 +409,32 @@ impl BufferState {
         actions
     }
 
-    pub fn handle_buffer_space(&mut self) -> Vec<BufferAction> {
-        if self.buffer_text.is_empty() || self.ai_busy {
+    pub fn handle_buffer_space(&mut self, cfg: &Config) -> Vec<BufferAction> {
+        if self.buffer_text.is_empty() {
+            return Vec::new();
+        }
+        if self.ai_busy {
+            // If an auto-check for this exact text is already in flight, upgrade it to auto-commit if clean
+            if self.in_flight_text.trim() == self.buffer_text.trim() {
+                self.auto_commit_on_clean = true;
+            }
             return Vec::new();
         }
         if self.has_pend() {
             self.inline_accept_current();
             Vec::new()
+        } else if !Self::has_enough_chars(cfg, &self.buffer_text) {
+            // Fewer than min_chars_for_ai -> skip AI check and commit directly on Space!
+            self.commit_raw_now().into_iter().collect()
         } else if self.ai_has_result
             && self.buffer_text.trim() == self.last_checked_text.trim()
         {
             self.commit_raw_now().into_iter().collect()
         } else {
-            self.start_ai("check", false).into_iter().collect()
+            // Trigger AI check via Space -> auto-commit if 0 issues!
+            self.start_ai(cfg, "check", false, true)
+                .into_iter()
+                .collect()
         }
     }
 
@@ -537,10 +578,10 @@ impl BufferState {
         }
     }
 
-    pub fn inline_toggle_polish(&mut self) -> Option<BufferAction> {
+    pub fn inline_toggle_polish(&mut self, cfg: &Config) -> Option<BufferAction> {
         let prefix = char_slice(&self.buffer_text, 0, self.checked_prefix_len);
         if self.polished_text.is_empty() || self.polished_text == prefix {
-            return self.start_ai("polish", false);
+            return self.start_ai(cfg, "polish", false, false);
         }
         self.show_polish = !self.show_polish;
         if self.show_polish {
@@ -570,6 +611,7 @@ impl BufferState {
         self.last_checked_text.clear();
         self.in_flight_text.clear();
         self.recheck_pending = false;
+        self.auto_commit_on_clean = false;
         self.polished_text.clear();
         self.show_polish = false;
         Some(BufferAction::CommitText(text))
@@ -579,6 +621,7 @@ impl BufferState {
         self.ai_gen += 1;
         self.ai_busy = false;
         self.recheck_pending = false;
+        self.auto_commit_on_clean = false;
         self.ai_error.clear();
         self.ai_has_result = false;
         self.checked_prefix_len = 0;
@@ -879,6 +922,95 @@ mod tests {
         );
         let acts = st.handle_event(&cfg, IpcEvent::Clear);
         assert_eq!(acts, vec![BufferAction::Hide]);
+        assert!(st.buffer_text.is_empty());
+    }
+
+    #[test]
+    fn test_min_chars_guard_and_space_auto_commit() {
+        let mut cfg = Config::default();
+        cfg.min_chars_for_ai = 4;
+        let mut st = BufferState::default();
+
+        // 1. Fewer than min_chars_for_ai (2 chars + punct): never checks in ANY state; Space commits directly!
+        let acts = st.handle_event(
+            &cfg,
+            IpcEvent::Append {
+                text: "好的。".into(),
+                auto_check: true,
+            },
+        );
+        assert!(!acts.contains(&BufferAction::ScheduleAutoCheck));
+        assert!(st.fire_auto_check(&cfg).is_none());
+        assert!(st.handle_event(&cfg, IpcEvent::Check).is_empty());
+        assert!(!st.ai_busy);
+
+        let sp_acts = st.handle_event(&cfg, IpcEvent::BufSpace);
+        assert_eq!(sp_acts, vec![BufferAction::CommitText("好的。".into())]);
+        assert!(st.buffer_text.is_empty());
+
+        // 2. Enough chars + Space triggers check -> 0 issues -> auto-commits immediately!
+        st.handle_event(
+            &cfg,
+            IpcEvent::Append {
+                text: "今天天气真不错".into(),
+                auto_check: false,
+            },
+        );
+        let sp_acts = st.handle_event(&cfg, IpcEvent::BufSpace);
+        let gen = match sp_acts.as_slice() {
+            [BufferAction::TriggerAi { gen, task, is_auto, .. }] => {
+                assert_eq!(task, "check");
+                assert!(!is_auto);
+                *gen
+            }
+            other => panic!("expected TriggerAi, got {other:?}"),
+        };
+        let clean_res = AiResult {
+            issues: vec![],
+            polished: "今天天气真不错".into(),
+            used_mock: true,
+            reused_conn: false,
+            latency_ms: 10,
+            model_label: "mock".into(),
+        };
+        let done_acts = st.on_ai_done(&cfg, gen, "今天天气真不错", "check", Ok(clean_res.clone()));
+        assert_eq!(done_acts, vec![BufferAction::CommitText("今天天气真不错".into())]);
+        assert!(st.buffer_text.is_empty());
+
+        // 3. Auto-check via punctuation -> 0 issues -> does NOT interrupt typing (no auto-commit)
+        st.handle_event(
+            &cfg,
+            IpcEvent::Append {
+                text: "今天天气真不错。".into(),
+                auto_check: false,
+            },
+        );
+        let trig = st.fire_auto_check(&cfg).unwrap();
+        let gen2 = match trig {
+            BufferAction::TriggerAi { gen, .. } => gen,
+            _ => panic!("expected TriggerAi"),
+        };
+        let done_acts2 = st.on_ai_done(&cfg, gen2, "今天天气真不错。", "check", Ok(clean_res.clone()));
+        assert!(done_acts2.is_empty());
+        assert_eq!(st.buffer_text, "今天天气真不错。");
+
+        // 4. Space pressed while punctuation auto-check is STILL in-flight -> upgrades to auto-commit on clean!
+        st.clear_buffer();
+        st.handle_event(
+            &cfg,
+            IpcEvent::Append {
+                text: "一切都非常顺利。".into(),
+                auto_check: false,
+            },
+        );
+        let trig3 = st.fire_auto_check(&cfg).unwrap();
+        let gen3 = match trig3 {
+            BufferAction::TriggerAi { gen, .. } => gen,
+            _ => panic!("expected TriggerAi"),
+        };
+        assert!(st.handle_event(&cfg, IpcEvent::BufSpace).is_empty());
+        let done_acts3 = st.on_ai_done(&cfg, gen3, "一切都非常顺利。", "check", Ok(clean_res));
+        assert_eq!(done_acts3, vec![BufferAction::CommitText("一切都非常顺利。".into())]);
         assert!(st.buffer_text.is_empty());
     }
 }
