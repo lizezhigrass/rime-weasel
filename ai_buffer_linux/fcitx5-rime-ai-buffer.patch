@@ -147,13 +147,37 @@ index a87c78b..4cc692f 100644
      RimeEngineConfig config_;
      std::unordered_map<std::string, std::unordered_map<std::string, bool>>
 diff --git a/src/rimestate.cpp b/src/rimestate.cpp
-index 76710d1..3c9cb97 100644
+index 76710d1..ca980fd 100644
 --- a/src/rimestate.cpp
 +++ b/src/rimestate.cpp
-@@ -48,6 +48,68 @@ bool emptyExceptAux(const InputPanel &inputPanel) {
+@@ -48,6 +48,92 @@ bool emptyExceptAux(const InputPanel &inputPanel) {
             (!inputPanel.candidateList() || inputPanel.candidateList()->empty());
  }
  
++
++
++const char *mapNumpadKey(KeySym sym) {
++    switch (sym) {
++    case FcitxKey_KP_0: return "0";
++    case FcitxKey_KP_1: return "1";
++    case FcitxKey_KP_2: return "2";
++    case FcitxKey_KP_3: return "3";
++    case FcitxKey_KP_4: return "4";
++    case FcitxKey_KP_5: return "5";
++    case FcitxKey_KP_6: return "6";
++    case FcitxKey_KP_7: return "7";
++    case FcitxKey_KP_8: return "8";
++    case FcitxKey_KP_9: return "9";
++    case FcitxKey_KP_Decimal: return ".";
++    case FcitxKey_KP_Add: return "+";
++    case FcitxKey_KP_Subtract: return "-";
++    case FcitxKey_KP_Multiply: return "*";
++    case FcitxKey_KP_Divide: return "/";
++    case FcitxKey_KP_Equal: return "=";
++    case FcitxKey_KP_Separator: return ",";
++    default: return nullptr;
++    }
++}
 +
 +bool shouldSkipBufferCommit(const char *text) {
 +    if (!text || !text[0]) {
@@ -219,7 +243,7 @@ index 76710d1..3c9cb97 100644
  } // namespace
  
  RimeState::RimeState(RimeEngine *engine, InputContext &ic)
-@@ -153,6 +215,45 @@ void RimeState::selectSchema(const std::string &schema) {
+@@ -153,6 +239,51 @@ void RimeState::selectSchema(const std::string &schema) {
      api->select_schema(session(), schema.data());
  }
  
@@ -234,7 +258,13 @@ index 76710d1..3c9cb97 100644
 +    if (!s) {
 +        return false;
 +    }
-+    return api->get_option(s, "ai_buffer") && !api->get_option(s, RIME_ASCII_MODE);
++    if (!api->get_option(s, "ai_buffer")) {
++        return false;
++    }
++    if (api->get_option(s, RIME_ASCII_MODE)) {
++        return ai_buf_has_buf(h);
++    }
++    return true;
 +}
 +
 +bool RimeState::isRimeComposing(RimeSessionId s) {
@@ -265,7 +295,7 @@ index 76710d1..3c9cb97 100644
  void RimeState::keyEvent(KeyEvent &event) {
      changedOptions_.clear();
      auto *ic = event.inputContext();
-@@ -196,6 +297,82 @@ void RimeState::keyEvent(KeyEvent &event) {
+@@ -196,6 +327,103 @@ void RimeState::keyEvent(KeyEvent &event) {
          // IBUS_RELEASE_MASK
          intStates |= (1 << 30);
      }
@@ -273,13 +303,16 @@ index 76710d1..3c9cb97 100644
 +    bool emergencyRaw = false;
 +    if (aiActive && !event.isRelease()) {
 +        auto *h = engine_->aiBuf();
-+        bool composing = isRimeComposing(session);
++        bool isAscii = !!api->get_option(session, RIME_ASCII_MODE);
++        bool composing = !isAscii && isRimeComposing(session);
 +        bool ctrl = states.test(KeyState::Ctrl);
 +        bool alt = states.test(KeyState::Mod1);
 +        bool shift = states.test(KeyState::Shift);
 +        auto sym = event.rawKey().sym();
++        auto effSym = event.key().sym();
 +
-+        if (!composing && ai_buf_has_buf(h)) {
++        if (!composing) {
++            if (ai_buf_has_buf(h)) {
 +            const char *op = nullptr;
 +            if (!ctrl && !alt && !shift && sym == FcitxKey_Escape) {
 +                op = "clear";
@@ -317,13 +350,31 @@ index 76710d1..3c9cb97 100644
 +                updateUI(ic, false);
 +                return;
 +            }
-+            // Buffer direct digits so they stay in order with buffered Chinese text
-+            if (!ctrl && !alt && !shift && sym >= FcitxKey_0 && sym <= FcitxKey_9) {
-+                char dg[2] = {static_cast<char>('0' + (sym - FcitxKey_0)), '\0'};
-+                ai_buf_append(h, dg, false);
-+                event.filterAndAccept();
-+                updateUI(ic, false);
-+                return;
++            }
++            // Capture numpad digits/operators (both Chinese mode & non-empty English mode)
++            if (!ctrl && !alt) {
++                if (const char *kp = mapNumpadKey(sym)) {
++                    ai_buf_append(h, kp, false);
++                    event.filterAndAccept();
++                    updateUI(ic, false);
++                    return;
++                }
++                if (isAscii && ai_buf_has_buf(h)) {
++                    // Printable ASCII while buffer is non-empty (Space already handled above)
++                    if (effSym >= 0x21 && effSym <= 0x7E) {
++                        char ch[2] = {static_cast<char>(effSym), '\0'};
++                        ai_buf_append(h, ch, false);
++                        event.filterAndAccept();
++                        updateUI(ic, false);
++                        return;
++                    }
++                } else if (!isAscii && !shift && sym >= FcitxKey_0 && sym <= FcitxKey_9) {
++                    char dg[2] = {static_cast<char>('0' + (sym - FcitxKey_0)), '\0'};
++                    ai_buf_append(h, dg, false);
++                    event.filterAndAccept();
++                    updateUI(ic, false);
++                    return;
++                }
 +            }
 +        } else if (composing) {
 +            if (ctrl && shift && !alt && (sym == FcitxKey_Return || sym == FcitxKey_KP_Enter)) {
@@ -348,7 +399,7 @@ index 76710d1..3c9cb97 100644
      if (!composeResult.empty()) {
          event.filterAndAccept();
          auto length = utf8::lengthValidated(composeResult);
-@@ -222,10 +399,15 @@ void RimeState::keyEvent(KeyEvent &event) {
+@@ -222,10 +450,15 @@ void RimeState::keyEvent(KeyEvent &event) {
  
      RIME_STRUCT(RimeCommit, commit);
      if (api->get_commit(session, &commit)) {
@@ -365,7 +416,7 @@ index 76710d1..3c9cb97 100644
  
      updateUI(ic, event.isRelease());
      if (!event.isRelease() && !lastSchema.empty() &&
-@@ -252,9 +434,14 @@ void RimeState::selectCandidate(InputContext *inputContext, int idx,
+@@ -252,9 +485,14 @@ void RimeState::selectCandidate(InputContext *inputContext, int idx,
      }
      RIME_STRUCT(RimeCommit, commit);
      if (api->get_commit(session, &commit)) {
@@ -381,7 +432,7 @@ index 76710d1..3c9cb97 100644
      updateUI(inputContext, false);
  }
  
-@@ -341,6 +528,11 @@ Text preeditFromRimeContext(const RimeContext &context, TextFormatFlags flag,
+@@ -341,6 +579,11 @@ Text preeditFromRimeContext(const RimeContext &context, TextFormatFlags flag,
  }
  
  void RimeState::updatePreedit(InputContext *ic, const RimeContext &context) {
@@ -393,7 +444,7 @@ index 76710d1..3c9cb97 100644
      PreeditMode mode = ic->capabilityFlags().test(CapabilityFlag::Preedit)
                             ? *engine_->config().preeditMode
                             : PreeditMode::No;
-@@ -389,6 +581,7 @@ void RimeState::updateUI(InputContext *ic, bool keyRelease) {
+@@ -389,6 +632,7 @@ void RimeState::updateUI(InputContext *ic, bool keyRelease) {
          inputPanel.reset();
      }
      bool oldEmptyExceptAux = emptyExceptAux(inputPanel);
@@ -401,7 +452,7 @@ index 76710d1..3c9cb97 100644
  
      do {
          auto *api = engine_->api();
-@@ -405,6 +598,9 @@ void RimeState::updateUI(InputContext *ic, bool keyRelease) {
+@@ -405,6 +649,9 @@ void RimeState::updateUI(InputContext *ic, bool keyRelease) {
              break;
          }
  
@@ -411,7 +462,7 @@ index 76710d1..3c9cb97 100644
          updatePreedit(ic, context);
  
          if (context.menu.num_candidates) {
-@@ -432,7 +628,28 @@ void RimeState::updateUI(InputContext *ic, bool keyRelease) {
+@@ -432,7 +679,28 @@ void RimeState::updateUI(InputContext *ic, bool keyRelease) {
          ic->updateUserInterface(UserInterfaceComponent::StatusArea);
      }
  
