@@ -1036,16 +1036,19 @@ impl FloatingWindow {
         if mt <= self.session_caret_mtime || mt <= 0.0 {
             return;
         }
-        self.session_caret_mtime = mt;
+        // Do NOT advance session_caret_mtime before read succeeds (avoids permanently swallowing
+        // a caret update on transient sharing violation during atomic MoveFileExW replace).
         let Some((al, at, _, _)) = read_caret_rect(&self.caret_path, 60.0, 0.0) else {
             return;
         };
         let Some((pal, pat, _, _)) = self.session_anchor_rc else {
+            self.session_caret_mtime = mt;
             self.position_window(cfg, true);
             return;
         };
-        let early = self.session_started_at.elapsed().as_secs_f64() < 0.40;
-        let (dx_thr, dy_thr) = if early { (8, 8) } else { (80, 30) };
+        let early = self.session_started_at.elapsed().as_secs_f64() < 0.50;
+        let (dx_thr, dy_thr) = if early { (4, 4) } else { (24, 14) };
+        self.session_caret_mtime = mt;
         if (al - pal).abs() > dx_thr || (at - pat).abs() > dy_thr {
             self.reset_session_anchor();
             self.position_window(cfg, true);
@@ -1095,6 +1098,8 @@ impl FloatingWindow {
                 self.last_caret_pos = Some((ax, ay));
                 (ax, ay)
             } else {
+                // Keep session_caret_mtime low so the very next caret write snaps immediately
+                self.session_caret_mtime = 0.0;
                 self.fallback_position(w, h)
             }
         } else {
@@ -1748,7 +1753,7 @@ unsafe extern "system" fn float_wnd_proc(
                 GetCursorPos(&mut pt);
                 let dx = pt.x - fw.drag_press_screen.0;
                 let dy = pt.y - fw.drag_press_screen.1;
-                if dx.abs() + dy.abs() >= 6 {
+                if dx.abs() + dy.abs() >= 12 {
                     let nx = fw.drag_win_origin.0 + dx;
                     let ny = fw.drag_win_origin.1 + dy;
                     fw.pinned_pos = Some((nx, ny));

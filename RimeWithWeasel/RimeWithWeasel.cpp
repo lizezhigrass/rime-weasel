@@ -52,15 +52,18 @@ bool _IsAiBufferActive(RimeApi* api, RimeSessionId session_id) {
   return true;
 }
 
-void _WriteAiBufferCaretRect(RECT const& rc) {
+void _WriteAiBufferCaretRect(RECT const& rc, WeaselSessionId ipc_id) {
   if ((rc.right <= rc.left && rc.bottom <= rc.top) ||
       rc.left < -10000 || rc.top < -10000)
     return;
   static RECT last_rc = {0, 0, 0, 0};
-  if (rc.left == last_rc.left && rc.top == last_rc.top &&
+  static WeaselSessionId last_ipc_id = 0;
+  if (ipc_id == last_ipc_id &&
+      rc.left == last_rc.left && rc.top == last_rc.top &&
       rc.right == last_rc.right && rc.bottom == last_rc.bottom)
     return;
   last_rc = rc;
+  last_ipc_id = ipc_id;
   try {
     fs::path caret_path = WeaselUserDataPath() / L"lua" / L"ai_buffer_caret.txt";
     fs::path tmp_path = caret_path;
@@ -503,7 +506,7 @@ void RimeWithWeaselHandler::UpdateInputPosition(RECT const& rc,
   DLOG(INFO) << "Update input position: (" << rc.left << ", " << rc.top
              << "), ipc_id = " << ipc_id
              << ", m_active_session = " << m_active_session;
-  _WriteAiBufferCaretRect(rc);
+  _WriteAiBufferCaretRect(rc, ipc_id);
   if (m_ui)
     m_ui->UpdateInputPosition(rc);
   if (m_disabled)

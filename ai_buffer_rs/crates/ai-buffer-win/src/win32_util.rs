@@ -296,16 +296,15 @@ pub fn get_caret_anchor_rect(
     }
 
     unsafe {
-        // Tier 2: Live WeaselPanel in TSF foreground app or WeaselServer
+        // Tier 2: Live VISIBLE WeaselPanel only (never trust stale hidden panel coordinates)
         let panel = find_weasel_panel_hwnd(target_hwnd);
-        if !panel.is_null() {
+        if !panel.is_null() && IsWindowVisible(panel) != 0 {
             let mut r: RECT = zeroed();
             if GetWindowRect(panel, &mut r) != 0 {
                 let w = r.right - r.left;
                 let h = r.bottom - r.top;
                 if w > 0 && h > 0 && r.left > -10000 && r.top > -10000 {
-                    let vis = IsWindowVisible(panel) != 0;
-                    return Some((r.left, r.top, r.right, r.bottom, vis));
+                    return Some((r.left, r.top, r.right, r.bottom, true));
                 }
             }
         }
@@ -332,6 +331,14 @@ pub fn get_caret_anchor_rect(
                     }
                 }
             }
+        }
+    }
+
+    // Tier 1b: Fall back to very recent ai_buffer_caret.txt (<= 2.0s) even if slightly older
+    // than target_switched_wall (handles rapid focus bounces to the same caret rect).
+    if min_caret_mtime > 0.0 {
+        if let Some((l, t, r, b)) = read_caret_rect(caret_path, 2.0, 0.0) {
+            return Some((l, t, r, b, false));
         }
     }
     None
