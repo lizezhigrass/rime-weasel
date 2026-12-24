@@ -44,6 +44,10 @@ local function send_append(text, auto_check)
     if not text or text == "" then return end
     local flag = auto_check and "true" or "false"
     send_event('{"op":"append","text":"' .. json_escape(text) .. '","auto_check":' .. flag .. '}')
+    -- Guard against refresh_state() reading stale buf=0 from disk during the
+    -- ~25ms window before the daemon processes this append event.
+    cached_has_buf = true
+    last_state_check = os.clock()
 end
 
 local function send_preedit(text, cands, sel, page_no, has_next)

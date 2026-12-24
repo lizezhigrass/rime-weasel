@@ -6,7 +6,8 @@ use std::path::Path;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicIsize, Ordering};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, BOOL, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, POINT, RECT,
+    CloseHandle, GetLastError, GlobalFree, BOOL, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, POINT,
+    RECT,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     ClientToScreen, GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
@@ -15,7 +16,8 @@ use windows_sys::Win32::Security::{
     GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
 };
 use windows_sys::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard,
+    SetClipboardData,
 };
 use windows_sys::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
@@ -29,8 +31,10 @@ use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, PROCESS_SYSTEM_DPI_AWARE,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, SetFocus, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
-    KEYEVENTF_UNICODE, VK_CONTROL, VK_V,
+    GetAsyncKeyState, MapVirtualKeyW, SendInput, SetFocus, INPUT, INPUT_0, INPUT_KEYBOARD,
+    KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, VK_CONTROL, VK_LCONTROL,
+    VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
+    VK_SPACE, VK_V,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -425,9 +429,21 @@ pub fn move_resize_window_no_activate(hwnd: HWND, x: i32, y: i32, w: i32, h: i32
     }
 }
 
-pub fn get_clipboard_text() -> Option<String> {
+pub fn get_clipboard_sequence_number() -> u32 {
+    unsafe { GetClipboardSequenceNumber() }
+}
+
+pub fn get_clipboard_text(owner: HWND) -> Option<String> {
     unsafe {
-        if OpenClipboard(null_mut()) == 0 {
+        let mut opened = false;
+        for _ in 0..8 {
+            if OpenClipboard(owner) != 0 {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if !opened {
             return None;
         }
         let h = GetClipboardData(CF_UNICODETEXT);
@@ -453,57 +469,110 @@ pub fn get_clipboard_text() -> Option<String> {
     }
 }
 
-pub fn set_clipboard_text(text: &str) -> bool {
+/// Sets CF_UNICODETEXT using an explicit clipboard owner HWND (required by Win32
+/// when calling EmptyClipboard so OLE/Excel clipboard viewers behave reliably).
+/// Returns Ok(clipboard_sequence_number) on success, or Err(GetLastError()) on failure.
+pub fn set_clipboard_text_with_owner(owner: HWND, text: &str) -> Result<u32, u32> {
     let wide = to_wide(text);
     let bytes = wide.len() * 2;
     unsafe {
-        for _ in 0..4 {
-            if OpenClipboard(null_mut()) != 0 {
+        let mut last_err = 0u32;
+        for _ in 0..30 {
+            if OpenClipboard(owner) != 0 {
                 EmptyClipboard();
                 let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
                 if hmem.is_null() {
+                    last_err = GetLastError();
                     CloseClipboard();
-                    return false;
+                    return Err(last_err);
                 }
                 let ptr = GlobalLock(hmem) as *mut u16;
                 if ptr.is_null() {
+                    last_err = GetLastError();
+                    GlobalFree(hmem);
                     CloseClipboard();
-                    return false;
+                    return Err(last_err);
                 }
                 std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
                 GlobalUnlock(hmem);
-                let ok = !SetClipboardData(CF_UNICODETEXT, hmem).is_null();
+                let res = SetClipboardData(CF_UNICODETEXT, hmem);
+                if res.is_null() {
+                    last_err = GetLastError();
+                    GlobalFree(hmem);
+                    CloseClipboard();
+                    return Err(last_err);
+                }
                 CloseClipboard();
-                return ok;
+                return Ok(GetClipboardSequenceNumber());
             }
-            std::thread::sleep(std::time::Duration::from_millis(12));
+            last_err = GetLastError();
+            std::thread::sleep(std::time::Duration::from_millis(15));
         }
-        false
+        Err(last_err)
+    }
+}
+
+/// Waits briefly until Space or modifier keys (Shift/Alt/Win/Ctrl) are physically
+/// released so injected Ctrl+V is never mangled into Ctrl+Shift+V / Ctrl+Alt+V / Ctrl+Space.
+pub fn wait_keys_released(max_wait_ms: u64) {
+    let watch_vks: [i32; 12] = [
+        VK_SPACE as i32,
+        VK_SHIFT as i32,
+        VK_LSHIFT as i32,
+        VK_RSHIFT as i32,
+        VK_MENU as i32,
+        VK_LMENU as i32,
+        VK_RMENU as i32,
+        VK_LWIN as i32,
+        VK_RWIN as i32,
+        VK_CONTROL as i32,
+        VK_LCONTROL as i32,
+        VK_RCONTROL as i32,
+    ];
+    let start = std::time::Instant::now();
+    let limit = std::time::Duration::from_millis(max_wait_ms);
+    while start.elapsed() < limit {
+        let any_down = unsafe {
+            watch_vks
+                .iter()
+                .any(|&vk| (GetAsyncKeyState(vk) as u16 & 0x8000) != 0)
+        };
+        if !any_down {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }
 
 pub fn send_ctrl_v() {
-    let mk = |vk: u16, flags: u32| INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: vk,
-                wScan: 0,
-                dwFlags: flags,
-                time: 0,
-                dwExtraInfo: 0,
+    let mk = |vk: u16, flags: u32| {
+        let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) as u16 };
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: scan,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
             },
-        },
+        }
     };
-    let inputs = [
-        mk(VK_CONTROL, 0),
-        mk(VK_V, 0),
-        mk(VK_V, KEYEVENTF_KEYUP),
-        mk(VK_CONTROL, KEYEVENTF_KEYUP),
-    ];
-    unsafe {
-        SendInput(inputs.len() as u32, inputs.as_ptr(), size_of::<INPUT>() as i32);
-    }
+    let send_one = |inp: INPUT| unsafe {
+        SendInput(1, &inp, size_of::<INPUT>() as i32);
+    };
+    // Split Ctrl down -> V down -> V up -> Ctrl up with real intervals so apps like
+    // Excel that inspect GetAsyncKeyState(VK_CONTROL) when handling WM_KEYDOWN(VK_V)
+    // always observe Ctrl held down.
+    send_one(mk(VK_LCONTROL, 0));
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    send_one(mk(VK_V, 0));
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    send_one(mk(VK_V, KEYEVENTF_KEYUP));
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    send_one(mk(VK_LCONTROL, KEYEVENTF_KEYUP));
 }
 
 pub fn send_vk(vk: u16) {

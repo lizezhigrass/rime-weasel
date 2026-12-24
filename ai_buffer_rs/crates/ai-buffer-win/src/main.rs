@@ -25,13 +25,15 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::mem::zeroed;
 use std::ptr::null_mut;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use win32_util::{
-    acquire_single_instance_mutex, enable_per_monitor_dpi, focus_window, get_clipboard_text,
-    get_focused_child_hwnd, get_hwnd_process_info, is_process_elevated, open_file_in_shell,
-    send_ctrl_v, send_unicode_text, set_clipboard_text,
+    acquire_single_instance_mutex, enable_per_monitor_dpi, focus_window,
+    get_clipboard_sequence_number, get_clipboard_text, get_focused_child_hwnd,
+    get_hwnd_process_info, is_process_elevated, open_file_in_shell, send_ctrl_v,
+    send_unicode_text, set_clipboard_text_with_owner, wait_keys_released,
 };
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
@@ -68,6 +70,8 @@ struct AppController {
     settings_slot: Arc<SettingsResultSlot>,
     ai_results: Arc<Mutex<Vec<AiDonePayload>>>,
     toast_queue: Arc<Mutex<Option<(String, u32)>>>,
+    commit_lock: Arc<Mutex<()>>,
+    commit_seq: Arc<AtomicU64>,
     target_hwnd: HWND,
     target_focus_hwnd: HWND,
     target_proc_name: String,
@@ -114,6 +118,8 @@ impl AppController {
             settings_slot: SettingsResultSlot::new(),
             ai_results: Arc::new(Mutex::new(Vec::new())),
             toast_queue: Arc::new(Mutex::new(None)),
+            commit_lock: Arc::new(Mutex::new(())),
+            commit_seq: Arc::new(AtomicU64::new(0)),
             target_hwnd: null_mut(),
             target_focus_hwnd: null_mut(),
             target_proc_name: String::new(),
@@ -267,9 +273,14 @@ impl AppController {
     }
 
     fn commit_text_to_target(&mut self, text: String) {
-        if self.state.draft_editing {
+        let was_draft_editing = self.state.draft_editing;
+        if was_draft_editing {
             self.state.draft_editing = false;
             self.float_win.exit_edit_mode(false);
+        } else {
+            // Capture the live foreground window right before committing so we never
+            // rely on a 120ms-stale target_hwnd when switching apps or Excel cells.
+            self.capture_target_before_focus();
         }
         self.float_win.hide();
         self.write_state(true);
@@ -279,6 +290,10 @@ impl AppController {
         let cfg = self.cfg.clone();
         let toast_q = self.toast_queue.clone();
         let own_hwnd = self.float_win.hwnd as usize;
+        let log_path = self.paths.log_path.clone();
+        let commit_lock = self.commit_lock.clone();
+        let commit_seq = self.commit_seq.clone();
+        let my_seq = commit_seq.fetch_add(1, Ordering::SeqCst) + 1;
 
         thread::spawn(move || {
             if text.is_empty() {
@@ -286,45 +301,119 @@ impl AppController {
             }
             let h = hwnd as HWND;
             let fh = fhwnd as HWND;
+            let own_h = own_hwnd as HWND;
+
+            // Serialize all commits so rapid back-to-back cell entries never race on
+            // the clipboard or SendInput.
+            let guard = match commit_lock.lock() {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+
             let (pid, pname) = get_hwnd_process_info(h);
+            let pname_lower = pname.to_ascii_lowercase();
+            let is_office_sheet = matches!(
+                pname_lower.as_str(),
+                "excel.exe" | "et.exe" | "wps.exe" | "winword.exe" | "powerpnt.exe"
+            );
             let self_pid = unsafe { GetCurrentProcessId() };
             if is_process_elevated(pid) && !is_process_elevated(self_pid) {
-                set_clipboard_text(&text);
+                let _ = set_clipboard_text_with_owner(own_h, &text);
                 if let Ok(mut g) = toast_q.lock() {
                     *g = Some((format!("目标({pname})为管理员权限，已复制到剪贴板"), 2200));
                 }
                 unsafe {
-                    PostMessageW(own_hwnd as HWND, WM_APP_TOAST, 0, 0);
+                    PostMessageW(own_h, WM_APP_TOAST, 0, 0);
                 }
+                drop(guard);
                 return;
             }
 
-            focus_window(h, fh);
-            thread::sleep(Duration::from_millis(cfg.auto_paste_delay_ms.max(20)));
+            // Only steal/restore focus when we actually moved focus (draft editing) or
+            // target is not currently foreground. Calling AttachThreadInput + SetFocus on
+            // an already-focused Excel window disrupts in-cell editing (EXCEL6 vs EXCEL7).
+            let live_fg = unsafe { GetForegroundWindow() };
+            let need_refocus = was_draft_editing || (!h.is_null() && live_fg != h);
+            if need_refocus {
+                focus_window(h, fh);
+                thread::sleep(Duration::from_millis(cfg.auto_paste_delay_ms.max(40)));
+            } else {
+                thread::sleep(Duration::from_millis(cfg.auto_paste_delay_ms.clamp(15, 35)));
+            }
+
+            // Wait until Space / Shift / Alt / Win are released so Ctrl+V is never turned
+            // into Ctrl+Shift+V / Ctrl+Alt+V / Ctrl+Space inside Excel.
+            wait_keys_released(180);
 
             if cfg.commit_method == "unicode" {
                 send_unicode_text(&text);
+                drop(guard);
                 return;
             }
 
             let old_clip = if cfg.restore_clipboard {
-                get_clipboard_text()
+                get_clipboard_text(own_h)
             } else {
                 None
             };
-            if set_clipboard_text(&text) {
-                thread::sleep(Duration::from_millis(20));
-                send_ctrl_v();
-                if cfg.restore_clipboard {
-                    if let Some(old) = old_clip {
-                        thread::sleep(Duration::from_millis(
-                            cfg.clipboard_restore_delay_ms.max(120),
-                        ));
-                        set_clipboard_text(&old);
+
+            let mut set_res = set_clipboard_text_with_owner(own_h, &text);
+            if set_res.is_err() && is_office_sheet {
+                // Excel/Office occasionally holds clipboard locks briefly during CutCopyMode;
+                // wait once more and retry before giving up.
+                thread::sleep(Duration::from_millis(120));
+                set_res = set_clipboard_text_with_owner(own_h, &text);
+            }
+
+            match set_res {
+                Ok(clip_seq) => {
+                    thread::sleep(Duration::from_millis(25));
+                    send_ctrl_v();
+                    // Keep commit_lock briefly so a rapid next commit won't overwrite
+                    // the clipboard before the target app finishes reading Ctrl+V.
+                    thread::sleep(Duration::from_millis(if is_office_sheet { 60 } else { 30 }));
+                    drop(guard);
+
+                    if cfg.restore_clipboard {
+                        if let Some(old) = old_clip {
+                            let restore_ms = if is_office_sheet {
+                                cfg.clipboard_restore_delay_ms.max(500)
+                            } else {
+                                cfg.clipboard_restore_delay_ms.max(250)
+                            };
+                            thread::sleep(Duration::from_millis(restore_ms));
+                            // Only restore if no newer commit happened and the user hasn't
+                            // copied anything else to the clipboard in the meantime.
+                            if commit_seq.load(Ordering::SeqCst) == my_seq
+                                && get_clipboard_sequence_number() == clip_seq
+                            {
+                                let _ = set_clipboard_text_with_owner(own_h, &old);
+                            }
+                        }
                     }
                 }
-            } else {
-                send_unicode_text(&text);
+                Err(err_code) => {
+                    log_msg(
+                        &log_path,
+                        &format!(
+                            "commit clipboard failed err={err_code} proc={pname} chars={}",
+                            text.chars().count()
+                        ),
+                    );
+                    if is_office_sheet {
+                        // In Excel Ready mode (EXCEL7), KEYEVENTF_UNICODE is silently dropped,
+                        // so notify the user instead of silently losing text.
+                        if let Ok(mut g) = toast_q.lock() {
+                            *g = Some(("剪贴板被占用，提交失败，请重试".to_string(), 2000));
+                        }
+                        unsafe {
+                            PostMessageW(own_h, WM_APP_TOAST, 0, 0);
+                        }
+                    } else {
+                        send_unicode_text(&text);
+                    }
+                    drop(guard);
+                }
             }
         });
     }
