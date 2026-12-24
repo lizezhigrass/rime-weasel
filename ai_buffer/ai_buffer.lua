@@ -187,6 +187,14 @@ local DIRECT_DIGITS = {
     ["5"]="5", ["6"]="6", ["7"]="7", ["8"]="8", ["9"]="9",
 }
 
+local KP_MAP = {
+    ["KP_0"]="0", ["KP_1"]="1", ["KP_2"]="2", ["KP_3"]="3", ["KP_4"]="4",
+    ["KP_5"]="5", ["KP_6"]="6", ["KP_7"]="7", ["KP_8"]="8", ["KP_9"]="9",
+    ["KP_Decimal"]=".", ["KP_Add"]="+", ["KP_Subtract"]="-",
+    ["KP_Multiply"]="*", ["KP_Divide"]="/", ["KP_Equal"]="=",
+    ["KP_Separator"]=",",
+}
+
 local function sync_live_preedit(ctx, env)
     if not is_active(ctx) then
         if last_preedit_sig ~= "||" then
@@ -284,7 +292,7 @@ function M.func(key, env)
         return wanxiang.RIME_PROCESS_RESULTS.kNoop
     end
 
-    if not is_active(context) then
+    if not context:get_option("ai_buffer") then
         return wanxiang.RIME_PROCESS_RESULTS.kNoop
     end
 
@@ -294,13 +302,19 @@ function M.func(key, env)
         return wanxiang.RIME_PROCESS_RESULTS.kNoop
     end
 
+    local is_ascii = context:get_option("ascii_mode")
+    -- 英文态下：缓冲区为空时完全直通；缓冲区已有内容时继续接管，避免输入内容脱离缓冲区
+    if is_ascii and not cached_has_buf then
+        return wanxiang.RIME_PROCESS_RESULTS.kNoop
+    end
+
     local repr = key:repr()
     local is_ctrl = key:ctrl()
     local is_alt = key:alt()
     local is_shift = key:shift()
 
-    -- ================= 正在组句 / 有候选菜单 =================
-    if context:is_composing() then
+    -- ================= 正在组句 / 有候选菜单（仅中文态） =================
+    if not is_ascii and context:is_composing() then
         -- 紧急逃生舱：Ctrl+Shift+Return 直接原生上屏，绕过缓存
         if is_ctrl and is_shift and (repr == "Control+Shift+Return" or repr == "Control+Shift+KP_Enter") then
             last_preedit_sig = "||"
@@ -468,9 +482,33 @@ function M.func(key, env)
         end
     end
 
-    -- 中文输入态下全量接管中文标点、数字和常见符号（即使缓冲区为空也直接进入统一渲染窗口）
+    -- 接管小键盘与字符输入（中文态下全量接管中文标点/数字/小键盘；英文态仅在缓冲区非空时接管 ASCII 字符/小键盘）
     if not is_ctrl and not is_alt then
         local base_key = repr:gsub("^Shift%+", "")
+
+        -- 小键盘数字与运算符（无论中文态或有缓冲的英文态都收入缓冲区）
+        local kp = KP_MAP[base_key]
+        if kp then
+            send_append(kp, false)
+            cached_has_buf = true
+            return wanxiang.RIME_PROCESS_RESULTS.kAccepted
+        end
+
+        if is_ascii then
+            -- 缓冲区非空且处于英文态：拦截所有可打印半角 ASCII 字符（0x21..0x7E；Space 已在上方作为查错/采纳键处理）
+            local kc = key.keycode
+            if type(kc) == "number" and kc >= 0x21 and kc <= 0x7E then
+                local ch = string.char(kc)
+                if is_shift and kc >= 0x61 and kc <= 0x7A then
+                    ch = string.upper(ch)
+                end
+                send_append(ch, false)
+                cached_has_buf = true
+                return wanxiang.RIME_PROCESS_RESULTS.kAccepted
+            end
+            return wanxiang.RIME_PROCESS_RESULTS.kNoop
+        end
+
         if base_key == "quotedbl" then
             local ch = quote_double_open and "”" or "“"
             quote_double_open = not quote_double_open
