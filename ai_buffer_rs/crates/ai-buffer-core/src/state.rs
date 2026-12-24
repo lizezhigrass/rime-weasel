@@ -159,7 +159,10 @@ impl BufferState {
                 if self.draft_editing {
                     return actions;
                 }
-                self.live_preedit = text;
+                // librime appends U+2038 (‸) as a preedit caret marker, which lacks a glyph in
+                // Microsoft YaHei under GDI and renders as a tofu box (□).
+                let clean_preedit = text.trim_end_matches('\u{2038}').replace('\u{2038}', "|");
+                self.live_preedit = clean_preedit;
                 self.live_cands = cands;
                 self.live_sel = sel;
                 self.live_page = page;

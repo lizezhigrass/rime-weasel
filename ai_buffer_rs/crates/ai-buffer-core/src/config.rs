@@ -94,6 +94,15 @@ pub struct ThemePalette {
     pub add_bg_cur: Rgb,
     pub add_fg_cur: Rgb,
     pub accepted_fg: Rgb,
+    // Candidate strip colors (can inherit directly from Weasel color scheme)
+    pub cand_bg: Rgb,
+    pub cand_fg: Rgb,
+    pub cand_label_fg: Rgb,
+    pub cand_comment_fg: Rgb,
+    pub cand_sel_bg: Rgb,
+    pub cand_sel_fg: Rgb,
+    pub cand_sel_label_fg: Rgb,
+    pub cand_sel_comment_fg: Rgb,
 }
 
 pub fn get_theme(theme_key: &str) -> ThemePalette {
@@ -129,6 +138,14 @@ pub fn get_theme(theme_key: &str) -> ThemePalette {
             add_bg_cur: Rgb(0x4A, 0xDE, 0x80),
             add_fg_cur: Rgb(0x05, 0x1B, 0x0C),
             accepted_fg: Rgb(0x7C, 0xE3, 0x8B),
+            cand_bg: Rgb(0x00, 0x00, 0x00),
+            cand_fg: Rgb(0xFF, 0xFF, 0xFF),
+            cand_label_fg: Rgb(0x8A, 0x92, 0xA6),
+            cand_comment_fg: Rgb(0x8A, 0x92, 0xA6),
+            cand_sel_bg: Rgb(0x6B, 0x93, 0xFF),
+            cand_sel_fg: Rgb(0x00, 0x00, 0x00),
+            cand_sel_label_fg: Rgb(0x00, 0x00, 0x00),
+            cand_sel_comment_fg: Rgb(0x00, 0x00, 0x00),
         },
         "light" => ThemePalette {
             key: "light",
@@ -161,6 +178,14 @@ pub fn get_theme(theme_key: &str) -> ThemePalette {
             add_bg_cur: Rgb(0x16, 0xA3, 0x4A),
             add_fg_cur: Rgb(0xFF, 0xFF, 0xFF),
             accepted_fg: Rgb(0x15, 0x80, 0x3D),
+            cand_bg: Rgb(0xF5, 0xF6, 0xFA),
+            cand_fg: Rgb(0x11, 0x18, 0x27),
+            cand_label_fg: Rgb(0x6B, 0x72, 0x80),
+            cand_comment_fg: Rgb(0x6B, 0x72, 0x80),
+            cand_sel_bg: Rgb(0x25, 0x63, 0xEB),
+            cand_sel_fg: Rgb(0xFF, 0xFF, 0xFF),
+            cand_sel_label_fg: Rgb(0xE2, 0xE8, 0xF0),
+            cand_sel_comment_fg: Rgb(0xFF, 0xFF, 0xFF),
         },
         _ => ThemePalette {
             key: "dark",
@@ -193,6 +218,14 @@ pub fn get_theme(theme_key: &str) -> ThemePalette {
             add_bg_cur: Rgb(0x22, 0xC5, 0x5E),
             add_fg_cur: Rgb(0x09, 0x1A, 0x0F),
             accepted_fg: Rgb(0x9E, 0xCE, 0x6A),
+            cand_bg: Rgb(0x1E, 0x20, 0x28),
+            cand_fg: Rgb(0xFF, 0xFF, 0xFF),
+            cand_label_fg: Rgb(0x78, 0x82, 0x96),
+            cand_comment_fg: Rgb(0x78, 0x82, 0x96),
+            cand_sel_bg: Rgb(0x7A, 0xA2, 0xF7),
+            cand_sel_fg: Rgb(0x11, 0x13, 0x18),
+            cand_sel_label_fg: Rgb(0x11, 0x13, 0x18),
+            cand_sel_comment_fg: Rgb(0x11, 0x13, 0x18),
         },
     }
 }
@@ -325,6 +358,8 @@ pub struct Config {
     #[serde(default = "def_theme")]
     pub theme: String,
     #[serde(default = "def_true")]
+    pub follow_weasel_style: bool,
+    #[serde(default = "def_true")]
     pub follow_caret: bool,
     #[serde(default = "def_enter_action")]
     pub buffered_enter_action: String,
@@ -382,6 +417,7 @@ impl Default for Config {
             enabled: true,
             mode: def_mode(),
             theme: def_theme(),
+            follow_weasel_style: true,
             follow_caret: true,
             buffered_enter_action: def_enter_action(),
             min_chars_for_ai: def_min_chars(),

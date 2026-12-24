@@ -1,11 +1,12 @@
 use crate::win32_util::{
     focus_window, from_wide, get_caret_anchor_rect, get_monitor_work_area, get_window_dpi,
-    move_resize_window_no_activate, move_window_no_activate, send_vk, set_no_activate_style,
-    to_wide,
+    is_system_dark_mode, move_resize_window_no_activate, move_window_no_activate, send_vk,
+    set_no_activate_style, to_wide,
 };
 use ai_buffer_core::config::{get_theme, Config, Rgb, ThemePalette};
 use ai_buffer_core::ipc::{file_mtime_secs, read_caret_rect};
 use ai_buffer_core::state::{RenderSnapshot, SpanStyle, StatusTone};
+use ai_buffer_core::weasel_style::WeaselStyle;
 use std::mem::{size_of, zeroed};
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
@@ -61,6 +62,7 @@ pub const ACT_THEME_BLACK: usize = 11;
 pub const ACT_THEME_LIGHT: usize = 12;
 pub const ACT_OPEN_JSON: usize = 13;
 pub const ACT_QUIT: usize = 14;
+pub const ACT_THEME_WEASEL: usize = 15;
 
 #[derive(Clone, Copy)]
 struct ClickRegion {
@@ -86,15 +88,17 @@ struct FontSet {
     underline: HFONT,
     small: HFONT,
     small_bold: HFONT,
+    label: HFONT,
+    comment: HFONT,
     cand: HFONT,
     cand_bold: HFONT,
 }
 
 impl FontSet {
-    fn create(dpi: u32) -> Self {
-        let mk = |pt: f32, weight: i32, underline: u32, strike: u32| -> HFONT {
+    fn create(dpi: u32, ws: &WeaselStyle, use_weasel: bool) -> Self {
+        let mk_face = |face_name: &str, pt: f32, weight: i32, underline: u32, strike: u32| -> HFONT {
             let h = -((pt * dpi as f32 / 72.0).round() as i32);
-            let face = to_wide("Microsoft YaHei UI");
+            let face = to_wide(face_name);
             unsafe {
                 CreateFontW(
                     h,
@@ -114,17 +118,54 @@ impl FontSet {
                 )
             }
         };
+        let ui_face = if use_weasel && !ws.font_face.is_empty() {
+            ws.font_face.as_str()
+        } else {
+            "Microsoft YaHei UI"
+        };
+        let cand_pt = if use_weasel {
+            ws.font_point.clamp(9.0, 20.0)
+        } else {
+            11.0
+        };
+        let body_pt = if use_weasel {
+            (ws.font_point - 0.5).clamp(9.5, 16.0)
+        } else {
+            10.5
+        };
+        let lbl_face = if use_weasel && !ws.label_font_face.is_empty() {
+            ws.label_font_face.as_str()
+        } else {
+            ui_face
+        };
+        let lbl_pt = if use_weasel {
+            ws.label_font_point.clamp(8.0, 18.0)
+        } else {
+            8.5
+        };
+        let cmt_face = if use_weasel && !ws.comment_font_face.is_empty() {
+            ws.comment_font_face.as_str()
+        } else {
+            ui_face
+        };
+        let cmt_pt = if use_weasel {
+            ws.comment_font_point.clamp(8.0, 18.0)
+        } else {
+            8.5
+        };
         Self {
             dpi,
-            normal: mk(10.5, FW_NORMAL as i32, 0, 0),
-            bold: mk(10.5, FW_BOLD as i32, 0, 0),
-            strike: mk(10.5, FW_NORMAL as i32, 0, 1),
-            strike_bold: mk(10.5, FW_BOLD as i32, 0, 1),
-            underline: mk(10.5, FW_NORMAL as i32, 1, 0),
-            small: mk(8.5, FW_NORMAL as i32, 0, 0),
-            small_bold: mk(8.5, FW_BOLD as i32, 0, 0),
-            cand: mk(11.0, FW_NORMAL as i32, 0, 0),
-            cand_bold: mk(11.0, FW_BOLD as i32, 0, 0),
+            normal: mk_face(ui_face, body_pt, FW_NORMAL as i32, 0, 0),
+            bold: mk_face(ui_face, body_pt, FW_BOLD as i32, 0, 0),
+            strike: mk_face(ui_face, body_pt, FW_NORMAL as i32, 0, 1),
+            strike_bold: mk_face(ui_face, body_pt, FW_BOLD as i32, 0, 1),
+            underline: mk_face(ui_face, body_pt, FW_NORMAL as i32, 1, 0),
+            small: mk_face(ui_face, 8.5, FW_NORMAL as i32, 0, 0),
+            small_bold: mk_face(ui_face, 8.5, FW_BOLD as i32, 0, 0),
+            label: mk_face(lbl_face, lbl_pt, FW_NORMAL as i32, 0, 0),
+            comment: mk_face(cmt_face, cmt_pt, FW_NORMAL as i32, 0, 0),
+            cand: mk_face(ui_face, cand_pt, FW_NORMAL as i32, 0, 0),
+            cand_bold: mk_face(ui_face, cand_pt, FW_BOLD as i32, 0, 0),
         }
     }
 
@@ -138,6 +179,8 @@ impl FontSet {
                 self.underline,
                 self.small,
                 self.small_bold,
+                self.label,
+                self.comment,
                 self.cand,
                 self.cand_bold,
             ] {
@@ -147,6 +190,25 @@ impl FontSet {
             }
         }
     }
+}
+
+struct CandidateLayoutItem {
+    idx: usize,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    is_sel: bool,
+    num_s: String,
+    num_w: i32,
+    num_h: i32,
+    txt_lines: Vec<String>,
+    txt_w: i32,
+    txt_line_h: i32,
+    cmt_lines: Vec<String>,
+    cmt_line_h: i32,
+    cmt_gap: i32,
+    same_line_cmt: bool,
 }
 
 impl Drop for FontSet {
@@ -174,6 +236,8 @@ pub struct FloatingWindow {
     caret_path: PathBuf,
     snapshot: RenderSnapshot,
     theme: ThemePalette,
+    weasel_style: WeaselStyle,
+    follow_weasel: bool,
     fonts: FontSet,
     regions: Vec<ClickRegion>,
     hover_idx: Option<usize>,
@@ -204,7 +268,7 @@ pub struct FloatingWindow {
 }
 
 impl FloatingWindow {
-    pub fn create(caret_path: PathBuf, cfg: &Config) -> Box<Self> {
+    pub fn create(caret_path: PathBuf, cfg: &Config, weasel_style: Option<WeaselStyle>) -> Box<Self> {
         let hinst = unsafe { GetModuleHandleW(null()) };
         let cls_name = to_wide("RimeAIBufferFloatWnd");
         unsafe {
@@ -223,7 +287,14 @@ impl FloatingWindow {
             RegisterClassW(&wc);
         }
 
-        let theme = get_theme(&cfg.theme);
+        let ws = weasel_style.unwrap_or_default();
+        let follow_weasel = cfg.follow_weasel_style;
+        let theme = if follow_weasel {
+            ws.to_theme_palette(is_system_dark_mode())
+                .unwrap_or_else(|| get_theme(&cfg.theme))
+        } else {
+            get_theme(&cfg.theme)
+        };
         let hwnd = unsafe {
             CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
@@ -245,7 +316,7 @@ impl FloatingWindow {
         }
 
         let dpi = get_window_dpi(hwnd);
-        let fonts = FontSet::create(dpi);
+        let fonts = FontSet::create(dpi, &ws, follow_weasel);
         let edit_bg_brush = unsafe { CreateSolidBrush(theme.card_bg.to_colorref()) };
 
         let edit_cls = to_wide("EDIT");
@@ -292,6 +363,8 @@ impl FloatingWindow {
                 has_next: false,
             },
             theme,
+            weasel_style: ws,
+            follow_weasel,
             fonts,
             regions: Vec::new(),
             hover_idx: None,
@@ -363,9 +436,40 @@ impl FloatingWindow {
         }
     }
 
-    pub fn apply_theme(&mut self, theme_key: &str) {
-        self.theme = get_theme(theme_key);
+    pub fn apply_appearance(&mut self, cfg: &Config, weasel_style: Option<WeaselStyle>) {
+        if let Some(ws) = weasel_style {
+            self.weasel_style = ws;
+        }
+        self.follow_weasel = cfg.follow_weasel_style;
+        self.theme = if self.follow_weasel {
+            self.weasel_style
+                .to_theme_palette(is_system_dark_mode())
+                .unwrap_or_else(|| get_theme(&cfg.theme))
+        } else {
+            get_theme(&cfg.theme)
+        };
+        let dpi = get_window_dpi(self.hwnd);
+        self.fonts = FontSet::create(dpi, &self.weasel_style, self.follow_weasel);
         unsafe {
+            PostMessageW(self.edit_hwnd, WM_SETFONT, self.fonts.normal as WPARAM, 1);
+            if !self.edit_bg_brush.is_null() {
+                DeleteObject(self.edit_bg_brush as _);
+            }
+            self.edit_bg_brush = CreateSolidBrush(self.theme.card_bg.to_colorref());
+            InvalidateRect(self.hwnd, null(), 0);
+            if self.snapshot.editing {
+                InvalidateRect(self.edit_hwnd, null(), 1);
+            }
+        }
+    }
+
+    pub fn apply_theme(&mut self, theme_key: &str) {
+        self.follow_weasel = false;
+        self.theme = get_theme(theme_key);
+        let dpi = get_window_dpi(self.hwnd);
+        self.fonts = FontSet::create(dpi, &self.weasel_style, false);
+        unsafe {
+            PostMessageW(self.edit_hwnd, WM_SETFONT, self.fonts.normal as WPARAM, 1);
             if !self.edit_bg_brush.is_null() {
                 DeleteObject(self.edit_bg_brush as _);
             }
@@ -403,11 +507,232 @@ impl FloatingWindow {
     fn ensure_dpi_fonts(&mut self) {
         let dpi = get_window_dpi(self.hwnd);
         if dpi != self.fonts.dpi {
-            self.fonts = FontSet::create(dpi);
+            self.fonts = FontSet::create(dpi, &self.weasel_style, self.follow_weasel);
             unsafe {
                 PostMessageW(self.edit_hwnd, WM_SETFONT, self.fonts.normal as WPARAM, 1);
             }
         }
+    }
+
+    fn format_cand_label(&self, idx: usize) -> String {
+        if self.follow_weasel {
+            let lbl = self.weasel_style.format_label(idx + 1);
+            if lbl.ends_with(' ') {
+                lbl
+            } else {
+                format!("{lbl} ")
+            }
+        } else {
+            format!("{}. ", idx + 1)
+        }
+    }
+
+    fn wrap_text_to_width(hdc: HDC, font: HFONT, text: &str, max_w: i32) -> (Vec<String>, i32, i32) {
+        let (_, base_h) = Self::measure_text(hdc, font, "字");
+        if text.is_empty() {
+            return (Vec::new(), 0, base_h.max(12));
+        }
+        let limit = max_w.max(24);
+        let mut lines = Vec::new();
+        let mut cur = String::new();
+        let mut cur_w = 0;
+        let mut max_line_w = 0;
+        for ch in text.chars() {
+            if ch == '\n' {
+                max_line_w = max_line_w.max(cur_w);
+                lines.push(std::mem::take(&mut cur));
+                cur_w = 0;
+                continue;
+            }
+            let mut buf = [0u8; 4];
+            let cs = ch.encode_utf8(&mut buf);
+            let (cw, _) = Self::measure_text(hdc, font, cs);
+            if !cur.is_empty() && cur_w + cw > limit {
+                max_line_w = max_line_w.max(cur_w);
+                lines.push(std::mem::take(&mut cur));
+                cur_w = 0;
+            }
+            cur.push(ch);
+            cur_w += cw;
+        }
+        if !cur.is_empty() {
+            max_line_w = max_line_w.max(cur_w);
+            lines.push(cur);
+        }
+        (lines, max_line_w, base_h.max(12))
+    }
+
+    fn pager_reserved_width(&self, hdc: HDC) -> i32 {
+        if self.snapshot.page == 0 && !self.snapshot.has_next {
+            return 0;
+        }
+        let pbtn_w = self.px(22);
+        let plbl = format!("P{}", self.snapshot.page + 1);
+        let (pw, _) = Self::measure_text(hdc, self.fonts.small, &plbl);
+        pbtn_w + self.px(4) + pw + self.px(4) + pbtn_w + self.px(8)
+    }
+
+    fn cand_gap_px(&self) -> i32 {
+        if self.follow_weasel {
+            self.px(self.weasel_style.candidate_spacing.clamp(4, 16))
+        } else {
+            self.px(4)
+        }
+    }
+
+    fn cand_radius_px(&self) -> i32 {
+        if self.follow_weasel {
+            self.px(self.weasel_style.corner_radius.clamp(2, 12))
+        } else {
+            self.px(5)
+        }
+    }
+
+    fn measure_natural_cand_row_width(&self, hdc: HDC) -> i32 {
+        if self.snapshot.cands.is_empty() || self.snapshot.editing {
+            return 0;
+        }
+        let pad_x = self.px(10);
+        let pad_inner = self.px(7);
+        let gap = self.cand_gap_px();
+        let mut total = 1 + pad_x + self.pager_reserved_width(hdc) + pad_x + 1;
+        for (idx, item) in self.snapshot.cands.iter().take(9).enumerate() {
+            let is_sel = idx == self.snapshot.sel;
+            let num_s = self.format_cand_label(idx);
+            let font_txt = if is_sel {
+                self.fonts.cand_bold
+            } else {
+                self.fonts.cand
+            };
+            let (nw, _) = Self::measure_text(hdc, self.fonts.label, &num_s);
+            let (tw, _) = Self::measure_text(hdc, font_txt, &item.text);
+            let cw = if !item.comment.is_empty() {
+                Self::measure_text(hdc, self.fonts.comment, &item.comment).0
+            } else {
+                0
+            };
+            let cmt_gap = if cw > 0 { self.px(4) } else { 0 };
+            total += pad_inner * 2 + nw + tw + cmt_gap + cw;
+            if idx + 1 < self.snapshot.cands.len().min(9) {
+                total += gap;
+            }
+        }
+        total
+    }
+
+    fn layout_candidates(
+        &self,
+        hdc: HDC,
+        start_x: i32,
+        max_x: i32,
+        cand_top: i32,
+    ) -> (Vec<CandidateLayoutItem>, i32) {
+        let mut out = Vec::new();
+        let base_cand_h = self.px(30);
+        if self.snapshot.cands.is_empty() || self.snapshot.editing {
+            return (out, base_cand_h);
+        }
+        let avail_w = (max_x - start_x).max(self.px(120));
+        let pad_inner = self.px(7);
+        let pad_v = self.px(4);
+        let pill_gap_x = self.cand_gap_px();
+        let row_gap = self.px(4);
+
+        let mut cx = start_x;
+        let mut cy = cand_top + self.px(2);
+        let mut row_h = 0i32;
+        let mut row_items = 0usize;
+
+        for (idx, item) in self.snapshot.cands.iter().take(9).enumerate() {
+            let is_sel = idx == self.snapshot.sel;
+            let num_s = self.format_cand_label(idx);
+            let font_txt = if is_sel {
+                self.fonts.cand_bold
+            } else {
+                self.fonts.cand
+            };
+            let (nw, nh) = Self::measure_text(hdc, self.fonts.label, &num_s);
+            let (tw_raw, th_raw) = Self::measure_text(hdc, font_txt, &item.text);
+            let (cw_raw, ch_raw) = if !item.comment.is_empty() {
+                Self::measure_text(hdc, self.fonts.comment, &item.comment)
+            } else {
+                (0, 0)
+            };
+            let cmt_gap = if cw_raw > 0 { self.px(4) } else { 0 };
+            let single_pill_w = pad_inner * 2 + nw + tw_raw + cmt_gap + cw_raw;
+
+            let mut same_line_cmt = true;
+            let (txt_lines, txt_w, txt_line_h, cmt_lines, cmt_line_h, pill_w, pill_h) =
+                if single_pill_w <= avail_w {
+                    let line_h = th_raw.max(nh).max(ch_raw);
+                    let ph = (line_h + pad_v * 2).max(self.px(26));
+                    (
+                        vec![item.text.clone()],
+                        tw_raw,
+                        th_raw.max(12),
+                        if item.comment.is_empty() {
+                            Vec::new()
+                        } else {
+                            vec![item.comment.clone()]
+                        },
+                        ch_raw.max(12),
+                        single_pill_w,
+                        ph,
+                    )
+                } else {
+                    // Wrap ultra-long candidate cleanly inside the row width so nothing is truncated!
+                    same_line_cmt = false;
+                    let text_limit = (avail_w - pad_inner * 2 - nw).max(self.px(60));
+                    let (tl, tw, tlh) = Self::wrap_text_to_width(hdc, font_txt, &item.text, text_limit);
+                    let (cl, cw, clh) = if !item.comment.is_empty() {
+                        Self::wrap_text_to_width(hdc, self.fonts.comment, &item.comment, text_limit)
+                    } else {
+                        (Vec::new(), 0, ch_raw.max(12))
+                    };
+                    let content_w = tw.max(cw);
+                    let total_txt_h = (tl.len().max(1) as i32) * (tlh + self.px(2));
+                    let total_cmt_h = if !cl.is_empty() {
+                        self.px(2) + (cl.len() as i32) * (clh + self.px(1))
+                    } else {
+                        0
+                    };
+                    let ph = (total_txt_h + total_cmt_h + pad_v * 2).max(self.px(26));
+                    let pw = (pad_inner * 2 + nw + content_w).min(avail_w);
+                    (tl, tw, tlh + self.px(2), cl, clh + self.px(1), pw, ph)
+                };
+
+            if row_items > 0 && cx + pill_w > max_x {
+                cy += row_h + row_gap;
+                cx = start_x;
+                row_h = 0;
+                row_items = 0;
+            }
+
+            out.push(CandidateLayoutItem {
+                idx,
+                x: cx,
+                y: cy,
+                w: pill_w,
+                h: pill_h,
+                is_sel,
+                num_s,
+                num_w: nw,
+                num_h: nh,
+                txt_lines,
+                txt_w,
+                txt_line_h,
+                cmt_lines,
+                cmt_line_h,
+                cmt_gap: if same_line_cmt { cmt_gap } else { 0 },
+                same_line_cmt,
+            });
+            cx += pill_w + pill_gap_x;
+            row_h = row_h.max(pill_h);
+            row_items += 1;
+        }
+
+        let total_h = ((cy + row_h + self.px(2)) - cand_top).max(base_cand_h);
+        (out, total_h)
     }
 
     fn measure_text(hdc: HDC, font: HFONT, text: &str) -> (i32, i32) {
@@ -490,24 +815,35 @@ impl FloatingWindow {
     fn compute_dimensions(&self) -> (i32, i32, i32) {
         let pad_x = self.px(10);
         let pad_y = self.px(7);
-        let win_w = self.px(460);
+        let base_w = self.px(460);
         let header_h = self.px(26);
         let gap1 = self.px(5);
         let buf_pad_x = self.px(8);
         let buf_pad_y = self.px(6);
         let line_h = self.px(21);
         let gap2 = self.px(4);
-        let cand_h = self.px(30); // FIXED height -> 0px jitter on cand <-> non-cand!
 
-        let text_max_w = win_w - pad_x * 2 - buf_pad_x * 2 - 2;
-        let line_count = unsafe {
+        let anchor_pt = self
+            .session_anchor_rc
+            .map(|(al, at, _, _)| (al, at))
+            .or(self.last_caret_pos)
+            .unwrap_or((0, 0));
+        let (ml, _, mr, _) = get_monitor_work_area(anchor_pt.0, anchor_pt.1);
+        let work_w = (mr - ml).max(base_w);
+        let max_win_w = (work_w - self.px(24)).min(self.px(980)).max(base_w);
+
+        let (win_w, line_count, cand_h) = unsafe {
             let hdc = GetDC(self.hwnd);
+            let natural_w = self.measure_natural_cand_row_width(hdc);
+            let win_w = natural_w.clamp(base_w, max_win_w);
+            let text_max_w = win_w - pad_x * 2 - buf_pad_x * 2 - 2;
             let n = if self.snapshot.editing {
                 let raw = self.get_edit_text();
                 let mut est = 0usize;
                 for ln in raw.split('\n') {
                     let w: usize = ln.chars().map(|c| if c as u32 > 127 { 2 } else { 1 }).sum();
-                    est += (w + 45) / 46;
+                    let chars_per_line = (text_max_w / self.px(9).max(1)).max(30) as usize;
+                    est += (w + chars_per_line - 1) / chars_per_line;
                     if est == 0 {
                         est = 1;
                     }
@@ -516,8 +852,10 @@ impl FloatingWindow {
             } else {
                 self.layout_spans(hdc, text_max_w).len().clamp(1, 6)
             };
+            let max_cand_x = win_w - 1 - pad_x - self.pager_reserved_width(hdc);
+            let (_, cand_h) = self.layout_candidates(hdc, 1 + pad_x, max_cand_x, 0);
             ReleaseDC(self.hwnd, hdc);
-            n as i32
+            (win_w, n as i32, cand_h)
         };
 
         let buf_h = line_count * line_h + buf_pad_y * 2;
@@ -588,13 +926,21 @@ impl FloatingWindow {
                 }
             }
         } else if size_changed {
-            if self.session_above && self.pinned_pos.is_none() {
-                if let Some((al, at, _, _)) = self.session_anchor_rc {
-                    let (_, mt, _, _) = get_monitor_work_area(al, at);
-                    let ax = self
+            if self.pinned_pos.is_none() {
+                if let Some((al, at, _, ab)) = self.session_anchor_rc {
+                    let (ml, mt, mr, mb) = get_monitor_work_area(al, at);
+                    let base_x = self
                         .session_anchor_x
-                        .unwrap_or_else(|| self.last_placed_xy.map(|p| p.0).unwrap_or(0));
-                    let ay = (at - h - 6).max(mt + 4);
+                        .unwrap_or_else(|| self.last_placed_xy.map(|p| p.0).unwrap_or(al));
+                    let ax = base_x.clamp(ml + 6, (mr - w - 6).max(ml + 6));
+                    let ay = if self.session_above {
+                        (at - h - 6).max(mt + 4)
+                    } else {
+                        self.session_anchor_y
+                            .unwrap_or((ab + 6).min(mb - h - 4).max(mt + 4))
+                            .min(mb - h - 4)
+                            .max(mt + 4)
+                    };
                     self.session_anchor_y = Some(ay);
                     self.last_placed_xy = Some((ax, ay));
                     self.last_placed_h = h;
@@ -1009,15 +1355,15 @@ impl FloatingWindow {
                 }
             }
 
-            // --- Bottom Fixed-Height Candidate Strip ---
+            // --- Bottom Candidate Area (dynamic width + multi-row wrapping, zero truncation) ---
             let cand_top = buf_r.bottom + self.px(4);
-            let cand_h = self.px(30);
+            let base_cand_h = self.px(30);
             if !self.snapshot.cands.is_empty() && !self.snapshot.editing {
                 // Pager on right if multiple pages
                 let mut max_cand_x = w - 1 - pad_x;
                 if self.snapshot.page > 0 || self.snapshot.has_next {
                     let pbtn_h = self.px(22);
-                    let pbtn_y = cand_top + (cand_h - pbtn_h) / 2;
+                    let pbtn_y = cand_top + (base_cand_h - pbtn_h) / 2;
                     let pbtn_w = self.px(22);
 
                     let next_r = RECT {
@@ -1052,7 +1398,7 @@ impl FloatingWindow {
                         mem_dc,
                         self.fonts.small,
                         max_cand_x - pw,
-                        cand_top + (cand_h - ph) / 2,
+                        cand_top + (base_cand_h - ph) / 2,
                         self.theme.muted,
                         &plbl,
                     );
@@ -1081,97 +1427,117 @@ impl FloatingWindow {
                         },
                         "<",
                     );
-                    max_cand_x -= pbtn_w + self.px(6);
+                    max_cand_x -= pbtn_w + self.px(8);
                 }
 
-                let mut cx = 1 + pad_x;
-                let pill_h = self.px(26);
-                let pill_y = cand_top + (cand_h - pill_h) / 2;
-                for (idx, item) in self.snapshot.cands.iter().take(9).enumerate() {
-                    let is_sel = idx == self.snapshot.sel;
-                    let num_s = format!("{}. ", idx + 1);
-                    let font_txt = if is_sel {
-                        self.fonts.cand_bold
-                    } else {
-                        self.fonts.cand
-                    };
-                    let (nw, nh) = Self::measure_text(mem_dc, self.fonts.small, &num_s);
-                    let (tw, th) = Self::measure_text(mem_dc, font_txt, &item.text);
-                    let (cw, ch) = if !item.comment.is_empty() {
-                        Self::measure_text(mem_dc, self.fonts.small, &item.comment)
-                    } else {
-                        (0, 0)
-                    };
-                    let pad_inner = self.px(7);
-                    let cmt_gap = if cw > 0 { self.px(3) } else { 0 };
-                    let pill_w = pad_inner * 2 + nw + tw + cmt_gap + cw;
-                    if cx + pill_w > max_cand_x && idx > 0 {
-                        break;
-                    }
+                let (items, _) = self.layout_candidates(mem_dc, 1 + pad_x, max_cand_x, cand_top);
+                let pad_inner = self.px(7);
+                let pad_v = self.px(4);
+                let pill_radius = self.cand_radius_px();
+
+                for it in items {
                     let pr = RECT {
-                        left: cx,
-                        top: pill_y,
-                        right: cx + pill_w,
-                        bottom: pill_y + pill_h,
+                        left: it.x,
+                        top: it.y,
+                        right: it.x + it.w,
+                        bottom: it.y + it.h,
                     };
                     let reg_idx = self.regions.len();
                     self.regions.push(ClickRegion {
                         rect: pr,
-                        kind: RegionKind::Candidate(idx),
+                        kind: RegionKind::Candidate(it.idx),
                     });
                     let is_hover = self.hover_idx == Some(reg_idx);
-                    if is_sel {
-                        Self::fill_round_rect(mem_dc, pr, self.px(5), self.theme.accent, None);
+                    if it.is_sel {
+                        Self::fill_round_rect(mem_dc, pr, pill_radius, self.theme.cand_sel_bg, None);
                     } else if is_hover {
-                        Self::fill_round_rect(mem_dc, pr, self.px(5), self.theme.btn_bg, None);
+                        Self::fill_round_rect(mem_dc, pr, pill_radius, self.theme.btn_bg, None);
                     }
 
-                    let num_fg = if is_sel {
-                        self.theme.accent_fg
+                    let num_fg = if it.is_sel {
+                        self.theme.cand_sel_label_fg
                     } else {
-                        self.theme.muted
+                        self.theme.cand_label_fg
                     };
-                    let txt_fg = if is_sel {
-                        self.theme.accent_fg
+                    let txt_fg = if it.is_sel {
+                        self.theme.cand_sel_fg
                     } else {
-                        self.theme.fg_strong
+                        self.theme.cand_fg
                     };
-                    let cmt_fg = if is_sel {
-                        self.theme.accent_fg
+                    let cmt_fg = if it.is_sel {
+                        self.theme.cand_sel_comment_fg
                     } else {
-                        self.theme.muted
+                        self.theme.cand_comment_fg
+                    };
+                    let font_txt = if it.is_sel {
+                        self.fonts.cand_bold
+                    } else {
+                        self.fonts.cand
                     };
 
-                    let mut tx = cx + pad_inner;
-                    Self::draw_text_at(
-                        mem_dc,
-                        self.fonts.small,
-                        tx,
-                        pill_y + (pill_h - nh) / 2 + self.px(1),
-                        num_fg,
-                        &num_s,
-                    );
-                    tx += nw;
-                    Self::draw_text_at(
-                        mem_dc,
-                        font_txt,
-                        tx,
-                        pill_y + (pill_h - th) / 2,
-                        txt_fg,
-                        &item.text,
-                    );
-                    tx += tw + cmt_gap;
-                    if cw > 0 {
+                    if it.same_line_cmt {
+                        let mut tx = it.x + pad_inner;
                         Self::draw_text_at(
                             mem_dc,
-                            self.fonts.small,
+                            self.fonts.label,
                             tx,
-                            pill_y + (pill_h - ch) / 2 + self.px(1),
-                            cmt_fg,
-                            &item.comment,
+                            it.y + (it.h - it.num_h) / 2,
+                            num_fg,
+                            &it.num_s,
                         );
+                        tx += it.num_w;
+                        if let Some(tline) = it.txt_lines.first() {
+                            Self::draw_text_at(
+                                mem_dc,
+                                font_txt,
+                                tx,
+                                it.y + (it.h - it.txt_line_h) / 2,
+                                txt_fg,
+                                tline,
+                            );
+                        }
+                        tx += it.txt_w + it.cmt_gap;
+                        if let Some(cline) = it.cmt_lines.first() {
+                            Self::draw_text_at(
+                                mem_dc,
+                                self.fonts.comment,
+                                tx,
+                                it.y + (it.h - it.cmt_line_h) / 2,
+                                cmt_fg,
+                                cline,
+                            );
+                        }
+                    } else {
+                        let tx0 = it.x + pad_inner;
+                        Self::draw_text_at(
+                            mem_dc,
+                            self.fonts.label,
+                            tx0,
+                            it.y + pad_v,
+                            num_fg,
+                            &it.num_s,
+                        );
+                        let text_x = tx0 + it.num_w;
+                        let mut ty = it.y + pad_v;
+                        for tline in &it.txt_lines {
+                            Self::draw_text_at(mem_dc, font_txt, text_x, ty, txt_fg, tline);
+                            ty += it.txt_line_h;
+                        }
+                        if !it.cmt_lines.is_empty() {
+                            ty += self.px(2);
+                            for cline in &it.cmt_lines {
+                                Self::draw_text_at(
+                                    mem_dc,
+                                    self.fonts.comment,
+                                    text_x,
+                                    ty,
+                                    cmt_fg,
+                                    cline,
+                                );
+                                ty += it.cmt_line_h;
+                            }
+                        }
                     }
-                    cx += pill_w + self.px(3);
                 }
             }
 
@@ -1220,21 +1586,32 @@ impl FloatingWindow {
                 to_wide("打开 AI 独立设置...").as_ptr(),
             );
             AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
-            let f_dark = if self.theme.key == "dark" {
+            let f_weasel = if self.follow_weasel {
                 MF_STRING | MF_CHECKED
             } else {
                 MF_STRING | MF_UNCHECKED
             };
-            let f_black = if self.theme.key == "black" {
+            let f_dark = if !self.follow_weasel && self.theme.key == "dark" {
                 MF_STRING | MF_CHECKED
             } else {
                 MF_STRING | MF_UNCHECKED
             };
-            let f_light = if self.theme.key == "light" {
+            let f_black = if !self.follow_weasel && self.theme.key == "black" {
                 MF_STRING | MF_CHECKED
             } else {
                 MF_STRING | MF_UNCHECKED
             };
+            let f_light = if !self.follow_weasel && self.theme.key == "light" {
+                MF_STRING | MF_CHECKED
+            } else {
+                MF_STRING | MF_UNCHECKED
+            };
+            AppendMenuW(
+                hmenu,
+                f_weasel,
+                ACT_THEME_WEASEL,
+                to_wide("跟随小狼毫样式（字体/字号/配色）").as_ptr(),
+            );
             AppendMenuW(hmenu, f_dark, ACT_THEME_DARK, to_wide("深色模式").as_ptr());
             AppendMenuW(
                 hmenu,

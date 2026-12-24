@@ -10,11 +10,12 @@ use ai_buffer_core::ipc::{
     file_mtime_secs, log_msg, now_unix_secs, write_state_file, QueueReader, RimePaths,
 };
 use ai_buffer_core::state::{BufferAction, BufferState};
+use ai_buffer_core::weasel_style::load_weasel_style;
 use floating_ui::{
     FloatingWindow, ACT_CHECK, ACT_CLEAR, ACT_COMMIT, ACT_EDIT, ACT_OPEN_JSON, ACT_POLISH,
-    ACT_QUIT, ACT_SETTINGS, ACT_THEME_BLACK, ACT_THEME_DARK, ACT_THEME_LIGHT, WM_APP_EDIT_CHANGED,
-    WM_APP_EDIT_CHECK, WM_APP_EDIT_COMMIT, WM_APP_EDIT_ESCAPE, WM_APP_EDIT_FOCUS_OUT,
-    WM_APP_UI_ACTION,
+    ACT_QUIT, ACT_SETTINGS, ACT_THEME_BLACK, ACT_THEME_DARK, ACT_THEME_LIGHT, ACT_THEME_WEASEL,
+    WM_APP_EDIT_CHANGED, WM_APP_EDIT_CHECK, WM_APP_EDIT_COMMIT, WM_APP_EDIT_ESCAPE,
+    WM_APP_EDIT_FOCUS_OUT, WM_APP_UI_ACTION,
 };
 use settings_ui::{
     open_settings_window, SettingsResultSlot, WM_APP_SETTINGS_CLOSED, WM_APP_SETTINGS_SAVED,
@@ -58,6 +59,7 @@ struct AppController {
     paths: RimePaths,
     cfg: Config,
     cfg_mtime: f64,
+    weasel_yaml_mtime: f64,
     ai_client: AiClient,
     watcher: QueueReader,
     state: BufferState,
@@ -73,13 +75,25 @@ struct AppController {
     edit_entered_at: Instant,
 }
 
+fn weasel_style_mtime(paths: &RimePaths) -> f64 {
+    if let Some(rime_dir) = paths.lua_dir.parent() {
+        let m1 = file_mtime_secs(&rime_dir.join("build").join("weasel.yaml"));
+        let m2 = file_mtime_secs(&rime_dir.join("weasel.custom.yaml"));
+        m1.max(m2)
+    } else {
+        0.0
+    }
+}
+
 impl AppController {
     fn new(paths: RimePaths) -> Self {
         let cfg = load_config(&paths.config_path);
         let cfg_mtime = file_mtime_secs(&paths.config_path);
+        let weasel_yaml_mtime = weasel_style_mtime(&paths);
+        let weasel_style = paths.lua_dir.parent().and_then(load_weasel_style);
         let ai_client = AiClient::new();
         let watcher = QueueReader::new(paths.queue_path.clone());
-        let float_win = FloatingWindow::create(paths.caret_path.clone(), &cfg);
+        let float_win = FloatingWindow::create(paths.caret_path.clone(), &cfg, weasel_style);
 
         // Prewarm configured check model connection on startup
         let p = resolve_provider(&cfg, "check", None, None);
@@ -91,6 +105,7 @@ impl AppController {
             paths,
             cfg,
             cfg_mtime,
+            weasel_yaml_mtime,
             ai_client,
             watcher,
             state: BufferState::default(),
@@ -360,8 +375,20 @@ impl AppController {
         if mt > self.cfg_mtime && mt > 0.0 {
             self.cfg_mtime = mt;
             self.cfg = load_config(&self.paths.config_path);
-            self.float_win.apply_theme(&self.cfg.theme);
+            let ws = self.paths.lua_dir.parent().and_then(load_weasel_style);
+            self.float_win.apply_appearance(&self.cfg, ws);
             log_msg(&self.paths.log_path, "config hot-reloaded");
+        }
+
+        // Hot-reload Weasel candidate style when build\weasel.yaml / weasel.custom.yaml changes
+        let wmt = weasel_style_mtime(&self.paths);
+        if wmt > self.weasel_yaml_mtime && wmt > 0.0 {
+            self.weasel_yaml_mtime = wmt;
+            if self.cfg.follow_weasel_style {
+                let ws = self.paths.lua_dir.parent().and_then(load_weasel_style);
+                self.float_win.apply_appearance(&self.cfg, ws);
+                log_msg(&self.paths.log_path, "weasel style hot-reloaded");
+            }
         }
 
         self.write_state(false);
@@ -410,12 +437,20 @@ impl AppController {
             ACT_SETTINGS => {
                 self.open_settings();
             }
+            ACT_THEME_WEASEL => {
+                self.cfg.follow_weasel_style = true;
+                let _ = save_config(&self.paths.config_path, &self.cfg);
+                self.cfg_mtime = file_mtime_secs(&self.paths.config_path);
+                let ws = self.paths.lua_dir.parent().and_then(load_weasel_style);
+                self.float_win.apply_appearance(&self.cfg, ws);
+            }
             ACT_THEME_DARK | ACT_THEME_BLACK | ACT_THEME_LIGHT => {
                 let tk = match act {
                     ACT_THEME_BLACK => "black",
                     ACT_THEME_LIGHT => "light",
                     _ => "dark",
                 };
+                self.cfg.follow_weasel_style = false;
                 self.cfg.theme = tk.to_string();
                 let _ = save_config(&self.paths.config_path, &self.cfg);
                 self.cfg_mtime = file_mtime_secs(&self.paths.config_path);
@@ -604,7 +639,8 @@ fn main() {
                     if let Some(new_cfg) = saved {
                         app.cfg = new_cfg;
                         app.cfg_mtime = file_mtime_secs(&app.paths.config_path);
-                        app.float_win.apply_theme(&app.cfg.theme);
+                        let ws = app.paths.lua_dir.parent().and_then(load_weasel_style);
+                        app.float_win.apply_appearance(&app.cfg, ws);
                         let p = resolve_provider(&app.cfg, "check", None, None);
                         if !p.api_base.is_empty()
                             && (!p.resolved_api_key.is_empty() || p.is_local)

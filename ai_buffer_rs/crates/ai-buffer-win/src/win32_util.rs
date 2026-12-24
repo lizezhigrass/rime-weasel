@@ -574,3 +574,29 @@ pub fn open_file_in_shell(path: &Path) {
         );
     }
 }
+
+pub fn is_system_dark_mode() -> bool {
+    use windows_sys::Win32::System::Registry::{
+        RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD,
+    };
+    let subkey = to_wide("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+    let valname = to_wide("AppsUseLightTheme");
+    let mut data: u32 = 1;
+    let mut size: u32 = size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            valname.as_ptr(),
+            RRF_RT_REG_DWORD,
+            null_mut(),
+            (&mut data as *mut u32).cast(),
+            &mut size,
+        )
+    };
+    if status == 0 {
+        data == 0
+    } else {
+        false
+    }
+}

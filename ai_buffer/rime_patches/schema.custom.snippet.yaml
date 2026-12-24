@@ -7,6 +7,6 @@ patch:
   switches/+:
     - name: ai_buffer
       states: [ 校对关, 校对开 ]
-      reset: 0
+      reset: 1
 
   "engine/processors/@before 0": lua_processor@*ai_buffer
