@@ -21,6 +21,7 @@ compile_commands.json
 /output/*.exe
 /output/rime.dll
 /output/weasel*.dll
+/output/ai_buffer_*.dll
 /output/*.ime
 /output/WeaselLanguageProfile.ps1
 /output/*.txt
