@@ -714,7 +714,7 @@ impl BufferState {
             let short: String = self.ai_error.chars().take(30).collect();
             (format!("· AI 异常: {short}"), StatusTone::Red)
         } else if !self.ai_has_result {
-            ("· AI 校对就绪".to_string(), StatusTone::Muted)
+            (String::new(), StatusTone::Muted)
         } else if pending.is_empty() {
             if !self.issues.is_empty() {
                 ("· 已处理全部建议".to_string(), StatusTone::Green)

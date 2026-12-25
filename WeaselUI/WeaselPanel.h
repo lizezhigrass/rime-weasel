@@ -44,7 +44,7 @@ class WeaselPanel {
   void _CreateLayout();
   bool _DrawPreedit(const Text& text, bool isPreedit);
   bool _DrawAiAuxCard(const Text& text);
-  void _SyncAiPollTimer(bool active, bool is_busy);
+  void _SyncAiPollTimer(bool active, bool is_busy, LONG64 rendered_seq = 0);
   void _CleanupAiSeqMap();
   bool _DrawCandidates();
   bool _ResizeWindow();

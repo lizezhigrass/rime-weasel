@@ -57,8 +57,11 @@ STDMETHODIMP WeaselTSF::DoEditSession(TfEditCookie ec) {
   // For a normal update, position the panel before publishing new candidates.
   // After a commit, the replacement composition's extent session flushes the
   // pending UI from _SetCompositionPosition().
-  if (ok && _IsComposing() && !compositionEnded)
-    _UpdateCompositionWindow(_pEditSessionContext);
+  if (ok && _IsComposing() && !compositionEnded) {
+    if (!_UpdateCompositionWindow(_pEditSessionContext)) {
+      _FlushPendingUI();
+    }
+  }
 
   // Wait for the current composition's real text extent before painting new
   // candidates. This avoids one frame at the previous caret position.

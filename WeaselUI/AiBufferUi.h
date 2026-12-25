@@ -17,7 +17,9 @@ struct AiSpanItem {
 struct AiAuxModel {
   std::vector<AiSpanItem> header;
   std::vector<AiSpanItem> body;
+  std::wstring preedit;
   bool is_busy = false;
+  LONG64 rendered_seq = 0;
 };
 
 struct AiBtnDef {
@@ -57,12 +59,18 @@ inline AiAuxModel ParseAiBufAux(const std::wstring& s) {
     if (sep > pos) {
       int code = static_cast<int>(s[pos]) - static_cast<int>(L'A');
       std::wstring txt = s.substr(pos + 1, sep - pos - 1);
-      if (code == 18) {
+      if (code == 19) {
+        if (!txt.empty())
+          m.rendered_seq = _wcstoi64(txt.c_str(), nullptr, 10);
+      } else if (code == 18) {
         in_body = true;
       } else if (!txt.empty()) {
         if (code == 14)
           m.is_busy = true;
-        if (in_body || code < 10) {
+        if (code == 7) {
+          // Keep live Rime preedit on its own dedicated row below the buffer card
+          m.preedit += txt;
+        } else if (in_body || code < 10) {
           m.body.push_back({code, std::move(txt)});
         } else {
           m.header.push_back({code, std::move(txt)});
@@ -115,6 +123,8 @@ struct AiCardMetrics {
   int row1_h = 0;
   int row2_top = 0;
   int row2_h = 0;
+  int row3_top = 0;
+  int row3_h = 0;
   int card_pad_x = 10;
   int card_pad_y = 7;
   int btn_h = 22;
@@ -122,6 +132,7 @@ struct AiCardMetrics {
   std::vector<int> btn_widths;
   std::wstring header_text;
   std::wstring body_text;
+  std::wstring preedit_text;
 };
 
 inline AiCardMetrics MeasureAiAuxCard(const std::wstring& aux_str,
@@ -149,6 +160,7 @@ inline AiCardMetrics MeasureAiAuxCard(const std::wstring& aux_str,
     out.header_text += sp.text;
   for (const auto& sp : model.body)
     out.body_text += sp.text;
+  out.preedit_text = model.preedit;
 
   // Measure header text
   CSize hdrSz(0, sc(16));
@@ -187,7 +199,9 @@ inline AiCardMetrics MeasureAiAuxCard(const std::wstring& aux_str,
 
   out.card_pad_x = sc(10);
   out.card_pad_y = sc(7);
+  int curY = out.row1_h;
 
+  // Row 2: Dedicated multi-line Buffer & Diff Card (ONLY buffered text, never merged with preedit)
   if (!out.body_text.empty()) {
     float wrapW = static_cast<float>((std::max)(sc(200), cardW - out.card_pad_x * 2));
     ComPtr<IDWriteTextLayout> layout;
@@ -219,12 +233,22 @@ inline AiCardMetrics MeasureAiAuxCard(const std::wstring& aux_str,
     }
     if (out.row2_h <= 0)
       out.row2_h = sc(28);
-    out.row2_top = out.row1_h + sc(6);
-    out.total_h = out.row2_top + out.row2_h;
-  } else {
-    out.total_h = out.row1_h;
+    out.row2_top = curY + sc(6);
+    curY = out.row2_top + out.row2_h;
   }
 
+  // Row 3: Separate dedicated line for live Rime preedit (below buffer card, above candidates)
+  if (!out.preedit_text.empty()) {
+    PtTextFormat preFmt = pD2D->pPreeditFormat ? pD2D->pPreeditFormat : bodyFmt;
+    CSize psz(0, sc(20));
+    pD2D->GetTextSize(out.preedit_text, out.preedit_text.size(), preFmt, &psz);
+    out.row3_top = curY + sc(6);
+    out.row3_h = (std::max)(sc(20), static_cast<int>(psz.cy));
+    cardW = (std::max)(cardW, (std::min)(maxCardW, static_cast<int>(psz.cx) + sc(8)));
+    curY = out.row3_top + out.row3_h;
+  }
+
+  out.total_h = curY;
   out.total_w = (std::max)(cardW, row1W);
   return out;
 }

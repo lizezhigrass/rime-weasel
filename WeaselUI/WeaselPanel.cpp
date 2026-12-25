@@ -146,7 +146,9 @@ void WeaselPanel::_CleanupAiSeqMap() {
   }
 }
 
-void WeaselPanel::_SyncAiPollTimer(bool active, bool is_busy) {
+void WeaselPanel::_SyncAiPollTimer(bool active,
+                                   bool is_busy,
+                                   LONG64 rendered_seq) {
   m_aiIsBusy = is_busy;
   if (!m_hWnd)
     return;
@@ -164,12 +166,13 @@ void WeaselPanel::_SyncAiPollTimer(bool active, bool is_busy) {
       m_pAiSeq = reinterpret_cast<const volatile LONG64*>(
           MapViewOfFile(m_hAiSeqMap, FILE_MAP_READ, 0, 0, 64));
       if (m_pAiSeq) {
-        m_lastAiSeq = *m_pAiSeq;
+        m_lastAiSeq = (rendered_seq > 0) ? rendered_seq : *m_pAiSeq;
       }
     }
-  } else {
-    // Sync baseline sequence after our own fresh render
-    m_lastAiSeq = *m_pAiSeq;
+  } else if (rendered_seq > 0) {
+    // Anchor baseline to the exact server sequence at render time so a wakeup
+    // occurring between _Respond() and Refresh() is NEVER swallowed.
+    m_lastAiSeq = rendered_seq;
   }
   if (!m_aiPollTimer) {
     m_aiPollTick = 0;
@@ -199,10 +202,10 @@ void WeaselPanel::ShowWindow(int nCmdShow) {
     return;
   ::ShowWindow(m_hWnd, nCmdShow);
   if (nCmdShow == SW_HIDE) {
-    _SyncAiPollTimer(false, false);
+    _SyncAiPollTimer(false, false, 0);
   } else if (IsAiBufAux(m_ctx.aux.str)) {
     AiAuxModel m = ParseAiBufAux(m_ctx.aux.str);
-    _SyncAiPollTimer(true, m.is_busy);
+    _SyncAiPollTimer(true, m.is_busy, m.rendered_seq);
   }
   if (m_pD2D) {
     if (nCmdShow != SW_HIDE) {
@@ -356,8 +359,10 @@ void WeaselPanel::_UpdateHideCandidates() {
   bool should_show_icon =
       (m_status.ascii_mode || !m_status.composing || !m_ctx.aux.empty());
   m_candidateCount = MIN((int)m_ctx.cinfo.candies.size(), MAX_CANDIDATES_COUNT);
-  // When candidate list vanishes, release sticky top/bottom placement state.
-  if (m_lastCandidateCount > 0 && m_candidateCount == 0) {
+  bool is_ai_buf = IsAiBufAux(m_ctx.aux.str);
+  // When candidate list vanishes, release sticky top/bottom placement state
+  // (keep sticky while AI buffer remains active to prevent vertical jumps).
+  if (m_lastCandidateCount > 0 && m_candidateCount == 0 && !is_ai_buf) {
     m_sticky = false;
   }
   m_lastCandidateCount = m_candidateCount;
@@ -372,15 +377,14 @@ void WeaselPanel::_UpdateHideCandidates() {
   bool show_schema_menu = m_status.schema_id == L".default";
   bool margin_negative =
       (DPI_SCALE(m_style.margin_x) < 0 || DPI_SCALE(m_style.margin_y) < 0);
-  bool is_ai_buf = IsAiBufAux(m_ctx.aux.str);
   if (!is_ai_buf) {
     m_hasAiButtons = false;
     m_hoverAiBtn = -1;
     m_pressedAiBtn = -1;
-    _SyncAiPollTimer(false, false);
+    _SyncAiPollTimer(false, false, 0);
   } else {
     AiAuxModel m = ParseAiBufAux(m_ctx.aux.str);
-    _SyncAiPollTimer(true, m.is_busy);
+    _SyncAiPollTimer(true, m.is_busy, m.rendered_seq);
   }
   // when to hide_cadidates?
   // 1. margin_negative, and not in show tips mode( ascii switching /
@@ -898,6 +902,25 @@ bool WeaselPanel::_DrawAiAuxCard(const Text& text) {
       m_pD2D->SetBrushColor(cTextNormal);
       m_pD2D->dc->DrawTextLayout(
           D2D1::Point2F(tx, ty), bodyLayout.Get(), m_pD2D->m_pBrush.Get(),
+          D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+    }
+  }
+
+  // --- Row 3: Separate dedicated line for live Rime preedit (below buffer card, above candidates) ---
+  if (!met.preedit_text.empty() && met.row3_h > 0) {
+    PtTextFormat preFmt = m_pD2D->pPreeditFormat ? m_pD2D->pPreeditFormat : bodyFmt;
+    ComPtr<IDWriteTextLayout> preLayout;
+    if (SUCCEEDED(m_pD2D->m_pWriteFactory->CreateTextLayout(
+            met.preedit_text.c_str(), static_cast<UINT32>(met.preedit_text.size()),
+            preFmt.Get(), static_cast<float>(cardW),
+            static_cast<float>(met.row3_h + 8), &preLayout)) &&
+        preLayout) {
+      uint32_t cPre = dark ? AiRgba(122, 188, 255) : cAccent;
+      m_pD2D->SetBrushColor(cPre);
+      m_pD2D->dc->DrawTextLayout(
+          D2D1::Point2F(static_cast<float>(cardLeft + static_cast<int>(sc(2.0f))),
+                        static_cast<float>(rcAux.top + met.row3_top)),
+          preLayout.Get(), m_pD2D->m_pBrush.Get(),
           D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
     }
   }

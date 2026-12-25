@@ -202,6 +202,8 @@ bool StandardLayout::IsInlinePreedit() const {
 }
 
 bool StandardLayout::ShouldDisplayStatusIcon() const {
+  if (IsAiBufAux(_context.aux.str))
+    return false;
   // rule 1. emphasis ascii mode
   // rule 2. show status icon when switching mode
   // rule 3. always show status icon with tips

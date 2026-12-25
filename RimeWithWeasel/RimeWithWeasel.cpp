@@ -197,7 +197,13 @@ struct NativeAiBridge {
   std::wstring BuildAuxWire() {
     if (!Ready())
       return {};
+    LONG64 cur_seq = pSeq ? InterlockedCompareExchange64(pSeq, 0, 0) : 0;
     std::wstring wire = WEASEL_AI_AUX_MAGIC;
+    // Style code 19 ('T') carries the exact shared sequence value at render time
+    // so WeaselPanel never swallows a wakeup arriving between _Respond and Refresh.
+    wire.push_back(static_cast<wchar_t>(L'A' + 19));
+    wire += std::to_wstring(cur_seq);
+    wire.push_back(WEASEL_AI_AUX_SEP);
     struct Ctx {
       std::wstring* out;
     } ctx{&wire};

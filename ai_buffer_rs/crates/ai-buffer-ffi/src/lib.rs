@@ -140,32 +140,44 @@ impl AiBufferHandle {
                     }
                 }
                 BufferAction::ScheduleAutoCheck => {
-                    let next_gen = {
-                        let mut g = self.shared.auto_check_gen.lock().unwrap();
-                        *g += 1;
-                        *g
-                    };
-                    let shared = self.shared.clone();
-                    thread::spawn(move || {
-                        thread::sleep(Duration::from_millis(200));
-                        let cur = *shared.auto_check_gen.lock().unwrap();
-                        if cur == next_gen {
-                            *shared.auto_check_due.lock().unwrap() = true;
-                            shared.signal();
-                        }
-                    });
+                    // Start auto-check immediately instead of waiting on a client poll
+                    // round-trip to fire the debounce timer; if already busy, mark
+                    // recheck_pending so it runs right after the in-flight check ends.
+                    if let Some(a) = self.state.fire_auto_check(&self.cfg) {
+                        self.exec_actions(vec![a]);
+                    }
                 }
                 BufferAction::TriggerAi {
                     gen,
                     snapshot,
                     task,
-                    ..
+                    is_auto,
                 } => {
+                    log_msg(
+                        &self.paths.log_path,
+                        &format!(
+                            "ai_start task={task} auto={is_auto} chars={}",
+                            snapshot.chars().count()
+                        ),
+                    );
                     let client = self.ai_client.clone();
                     let cfg = self.cfg.clone();
                     let shared = self.shared.clone();
+                    let log_p = self.paths.log_path.clone();
                     thread::spawn(move || {
                         let res = client.call_ai(&snapshot, &cfg, &task, None, None);
+                        match &res {
+                            Ok(r) => log_msg(
+                                &log_p,
+                                &format!(
+                                    "ai_done task={task} issues={} ms={} mock={}",
+                                    r.issues.len(),
+                                    r.latency_ms,
+                                    r.used_mock
+                                ),
+                            ),
+                            Err(e) => log_msg(&log_p, &format!("ai_err task={task} err={e}")),
+                        }
                         if let Ok(mut q) = shared.ai_done.lock() {
                             q.push(AiDoneItem {
                                 gen,
@@ -469,13 +481,13 @@ pub unsafe extern "C" fn ai_buf_emit_panel(
         }
     };
 
-    // Header line: badge + count + ai_status + model
+    // Header line: badge + count + active ai_status only (no idle prompt / model clutter)
     let badge_style = match snap.badge_tone {
         StatusTone::Green => 11,
         _ => 10,
     };
     emit(&snap.badge_text, badge_style);
-    if !snap.count_text.is_empty() {
+    if !handle.state.buffer_text.is_empty() && !snap.count_text.is_empty() {
         emit(&format!(" {}", snap.count_text), 12);
     }
     if !snap.ai_status_text.is_empty() {
@@ -487,9 +499,6 @@ pub unsafe extern "C" fn ai_buf_emit_panel(
             StatusTone::Accent => 10,
         };
         emit(&format!(" {}", snap.ai_status_text), st_code);
-    }
-    if !snap.model_label.is_empty() {
-        emit(&format!("  {}", snap.model_label), 17);
     }
 
     if !snap.spans.is_empty() {
