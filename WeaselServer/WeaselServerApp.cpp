@@ -93,4 +93,14 @@ void WeaselServerApp::SetupMenuHandlers() {
                           std::bind(explore, WeaselUserDataPath()));
   m_server.AddMenuHandler(ID_WEASELTRAY_LOGDIR,
                           std::bind(explore, WeaselLogPath()));
+  m_server.AddMenuHandler(ID_WEASELTRAY_AI_SETTINGS, [dir] {
+    std::filesystem::path exe = dir / L"ai_buffer_settings.exe";
+    if (!std::filesystem::exists(exe)) {
+      exe = WeaselUserDataPath() / L"lua" / L"ai_buffer_daemon.exe";
+    }
+    if (std::filesystem::exists(exe)) {
+      return execute(exe, std::wstring(L"--settings-only"));
+    }
+    return open(WeaselUserDataPath() / L"lua" / L"ai_buffer_config.json");
+  });
 }

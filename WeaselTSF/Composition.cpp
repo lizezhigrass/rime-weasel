@@ -205,6 +205,8 @@ STDMETHODIMP CGetTextExtentEditSession::DoEditSession(TfEditCookie ec) {
       }
     }
     _pTextService->_SetCompositionPosition(rc);
+  } else {
+    _pTextService->_FlushPendingUI();
   }
   return S_OK;
 }

@@ -17,7 +17,19 @@ WeaselTrayIcon::WeaselTrayIcon(weasel::UI& ui)
       m_schema_ascii_icon(),
       m_disabled(false) {}
 
-void WeaselTrayIcon::CustomizeMenu(HMENU hMenu) {}
+void WeaselTrayIcon::CustomizeMenu(HMENU hMenu) {
+  if (!hMenu)
+    return;
+  HMENU sub = GetSubMenu(hMenu, 0);
+  if (!sub)
+    sub = hMenu;
+  // Avoid duplicating if CustomizeMenu is called on every right-click
+  if (GetMenuState(sub, ID_WEASELTRAY_AI_SETTINGS, MF_BYCOMMAND) == (UINT)-1) {
+    InsertMenuW(sub, 0, MF_BYPOSITION | MF_SEPARATOR, 0, nullptr);
+    InsertMenuW(sub, 0, MF_BYPOSITION | MF_STRING, ID_WEASELTRAY_AI_SETTINGS,
+                L"AI \x7F13\x5B58\x6821\x5BF9\x8BBE\x7F6E(&A)...");
+  }
+}
 
 BOOL WeaselTrayIcon::Create(HWND hTargetWnd) {
   HMODULE hModule = GetModuleHandle(NULL);

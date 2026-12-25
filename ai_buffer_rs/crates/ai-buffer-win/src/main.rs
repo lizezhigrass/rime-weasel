@@ -564,9 +564,41 @@ impl AppController {
     }
 }
 
+fn run_settings_only(paths: RimePaths) {
+    let cfg = load_config(&paths.config_path);
+    let ai_client = AiClient::new();
+    let slot = SettingsResultSlot::new();
+    let hwnd = open_settings_window(
+        null_mut(),
+        null_mut(),
+        paths.config_path.clone(),
+        ai_client,
+        &cfg,
+        slot,
+    );
+    if hwnd.is_null() {
+        return;
+    }
+    let mut msg: MSG = unsafe { zeroed() };
+    while unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } > 0 {
+        unsafe {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        if unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindow(hwnd) } == 0 {
+            break;
+        }
+    }
+}
+
 fn main() {
     enable_per_monitor_dpi();
     let paths = RimePaths::discover();
+    let settings_only_arg = std::env::args().any(|a| a == "--settings-only");
+    if settings_only_arg {
+        run_settings_only(paths);
+        return;
+    }
     let open_settings_arg = std::env::args().any(|a| a == "--settings");
 
     let _mutex = match acquire_single_instance_mutex("Local\\RimeAIBufferDaemonRustMutex") {

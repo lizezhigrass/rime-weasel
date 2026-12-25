@@ -39,7 +39,23 @@ enum WEASEL_IPC_COMMAND {
 // on the server message thread instead of a pipe worker thread.
 #define WM_WEASEL_SERVICE_NOTIFY (WEASEL_IPC_LAST_COMMAND + 200)
 
+// Native AI Buffer integration: 16-bit synthetic keycodes (fit KeyEvent::keycode),
+// structured ctx.aux magic prefix, and cross-process wakeup sequence mapping.
+#define WEASEL_AI_KEY_POLL         0xFE01
+#define WEASEL_AI_KEY_BTN_CHECK    0xFE02
+#define WEASEL_AI_KEY_BTN_POLISH   0xFE03
+#define WEASEL_AI_KEY_BTN_COMMIT   0xFE04
+#define WEASEL_AI_KEY_BTN_CLEAR    0xFE05
+#define WEASEL_AI_KEY_BTN_SETTINGS 0xFE06
+#define WEASEL_AI_AUX_MAGIC        L"\x01AIBUF\x01"
+#define WEASEL_AI_AUX_SEP          L'\x02'
+
 namespace weasel {
+inline std::wstring GetAiBufferSeqMapName() {
+  std::wstring name = L"Local\\WeaselAiBufferSeq_";
+  name += getUsername();
+  return name;
+}
 struct PipeMessage {
   WEASEL_IPC_COMMAND Msg;
   DWORD wParam;

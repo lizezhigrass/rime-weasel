@@ -1,4 +1,5 @@
 #include "WeaselPanel.h"
+#include "AiBufferUi.h"
 #include "FullScreenLayout.h"
 #include "HorizontalLayout.h"
 #include "VHorizontalLayout.h"
@@ -85,6 +86,7 @@ WeaselPanel::WeaselPanel(UI& ui)
       m_in_server(ui.InServer()),
       m_style(ui.style()),
       m_uiCallback(ui.uiCallback()),
+      m_aiActionCallback(ui.aiActionCallback()),
       m_ostyle(ui.ostyle()),
       m_candidateCount(0),
       m_lastCandidateCount(0),
@@ -127,6 +129,52 @@ void WeaselPanel::_ClearTimers() {
     ::KillTimer(m_hWnd, AUTOHIDE_TIMER);
     m_autoHideTimer = 0;
   }
+  if (m_aiPollTimer) {
+    ::KillTimer(m_hWnd, AI_POLL_TIMER);
+    m_aiPollTimer = 0;
+  }
+}
+
+void WeaselPanel::_CleanupAiSeqMap() {
+  if (m_pAiSeq) {
+    UnmapViewOfFile(const_cast<LONG64*>(m_pAiSeq));
+    m_pAiSeq = nullptr;
+  }
+  if (m_hAiSeqMap) {
+    CloseHandle(m_hAiSeqMap);
+    m_hAiSeqMap = nullptr;
+  }
+}
+
+void WeaselPanel::_SyncAiPollTimer(bool active, bool is_busy) {
+  m_aiIsBusy = is_busy;
+  if (!m_hWnd)
+    return;
+  if (!active || m_in_server || m_preview_mode) {
+    if (m_aiPollTimer) {
+      ::KillTimer(m_hWnd, AI_POLL_TIMER);
+      m_aiPollTimer = 0;
+    }
+    return;
+  }
+  if (!m_pAiSeq) {
+    std::wstring mapName = GetAiBufferSeqMapName();
+    m_hAiSeqMap = OpenFileMappingW(FILE_MAP_READ, FALSE, mapName.c_str());
+    if (m_hAiSeqMap) {
+      m_pAiSeq = reinterpret_cast<const volatile LONG64*>(
+          MapViewOfFile(m_hAiSeqMap, FILE_MAP_READ, 0, 0, 64));
+      if (m_pAiSeq) {
+        m_lastAiSeq = *m_pAiSeq;
+      }
+    }
+  } else {
+    // Sync baseline sequence after our own fresh render
+    m_lastAiSeq = *m_pAiSeq;
+  }
+  if (!m_aiPollTimer) {
+    m_aiPollTick = 0;
+    m_aiPollTimer = ::SetTimer(m_hWnd, AI_POLL_TIMER, 40, NULL);
+  }
 }
 
 void WeaselPanel::ShowWithTimeout(size_t millisec) {
@@ -150,6 +198,12 @@ void WeaselPanel::ShowWindow(int nCmdShow) {
   if (IsLoaderLockHeld())
     return;
   ::ShowWindow(m_hWnd, nCmdShow);
+  if (nCmdShow == SW_HIDE) {
+    _SyncAiPollTimer(false, false);
+  } else if (IsAiBufAux(m_ctx.aux.str)) {
+    AiAuxModel m = ParseAiBufAux(m_ctx.aux.str);
+    _SyncAiPollTimer(true, m.is_busy);
+  }
   if (m_pD2D) {
     if (nCmdShow != SW_HIDE) {
       // ensure window resources exist when showing
@@ -318,15 +372,28 @@ void WeaselPanel::_UpdateHideCandidates() {
   bool show_schema_menu = m_status.schema_id == L".default";
   bool margin_negative =
       (DPI_SCALE(m_style.margin_x) < 0 || DPI_SCALE(m_style.margin_y) < 0);
+  bool is_ai_buf = IsAiBufAux(m_ctx.aux.str);
+  if (!is_ai_buf) {
+    m_hasAiButtons = false;
+    m_hoverAiBtn = -1;
+    m_pressedAiBtn = -1;
+    _SyncAiPollTimer(false, false);
+  } else {
+    AiAuxModel m = ParseAiBufAux(m_ctx.aux.str);
+    _SyncAiPollTimer(true, m.is_busy);
+  }
   // when to hide_cadidates?
   // 1. margin_negative, and not in show tips mode( ascii switching /
   // half-full switching / simp-trad switching / error tips), and not in
   // schema menu
   // 2. inline preedit without candidates
   bool inline_no_candidates =
-      (m_style.inline_preedit && m_candidateCount == 0) && !show_tips;
-  hide_candidates = inline_no_candidates ||
-                    (margin_negative && !show_tips && !show_schema_menu);
+      (m_style.inline_preedit && m_candidateCount == 0) && !show_tips &&
+      !is_ai_buf;
+  hide_candidates =
+      !is_ai_buf &&
+      (inline_no_candidates ||
+       (margin_negative && !show_tips && !show_schema_menu));
 }
 
 void WeaselPanel::Refresh() {
@@ -549,7 +616,299 @@ void WeaselPanel::DoPaint() {
   }
 }
 
+bool WeaselPanel::_DrawAiAuxCard(const Text& text) {
+  if (!m_pD2D || !m_pD2D->dc || !m_pD2D->m_pWriteFactory || !m_layout)
+    return false;
+
+  CRect rcAux = m_layout->GetAuxiliaryRect();
+  if (m_istorepos)
+    rcAux.OffsetRect(0, m_offsety_aux);
+  if (rcAux.IsRectNull())
+    return false;
+
+  AiAuxModel model = ParseAiBufAux(text.str);
+  AiCardMetrics met = MeasureAiAuxCard(text.str, m_style, m_pD2D);
+  float dpi = m_pD2D->m_dpiScaleLayout > 0.1f ? m_pD2D->m_dpiScaleLayout : 1.0f;
+  auto sc = [dpi](float v) -> float { return v * dpi; };
+
+  bool dark = IsAiDarkBack(m_style.back_color);
+  // Harmonize card width with the full panel inner content width so buttons align cleanly
+  CRect contentRc = m_layout->GetContentRect();
+  int innerRight = contentRc.right - m_layout->real_margin_x;
+  int cardLeft = rcAux.left;
+  int cardRight = (std::max)(static_cast<int>(rcAux.right), innerRight);
+  int cardW = (std::max)(120, cardRight - cardLeft);
+
+  std::wstring face = PickAiFontFace(m_style);
+  PtTextFormat hdrFmt = m_pD2D->GetOrCreateTextFormat(
+      face, AiHeaderFontPt(m_style), DWRITE_WORD_WRAPPING_NO_WRAP);
+  PtTextFormat bodyFmt = m_pD2D->GetOrCreateTextFormat(
+      face, AiBodyFontPt(m_style), DWRITE_WORD_WRAPPING_WRAP);
+  if (!hdrFmt || !bodyFmt)
+    return false;
+
+  auto makeBrush = [&](uint32_t abgr) -> ComPtr<ID2D1SolidColorBrush> {
+    ComPtr<ID2D1SolidColorBrush> br;
+    m_pD2D->dc->CreateSolidColorBrush(AiColorF(abgr), &br);
+    return br;
+  };
+
+  // Palette (auto light/dark harmonized with active Weasel scheme)
+  uint32_t cBadgeBlue = dark ? AiRgba(122, 180, 255) : AiRgba(26, 115, 232);
+  uint32_t cBadgeGreen = dark ? AiRgba(110, 224, 154) : AiRgba(22, 140, 72);
+  uint32_t cMuted = dark ? AiRgba(158, 166, 180) : AiRgba(106, 115, 128);
+  uint32_t cYellow = dark ? AiRgba(250, 198, 92) : AiRgba(196, 126, 0);
+  uint32_t cRedText = dark ? AiRgba(255, 130, 130) : AiRgba(196, 36, 48);
+  uint32_t cTextNormal =
+      COLORNOTTRANSPARENT(m_style.text_color)
+          ? m_style.text_color
+          : (dark ? AiRgba(236, 240, 246) : AiRgba(30, 34, 42));
+  uint32_t cAccent =
+      COLORNOTTRANSPARENT(m_style.hilited_candidate_back_color)
+          ? m_style.hilited_candidate_back_color
+          : cBadgeBlue;
+
+  // --- Row 1: Header spans (left) + 5 clickable pill buttons (right) ---
+  size_t btnCount = 0;
+  const AiBtnDef* btns = GetAiBtnDefs(btnCount);
+  int btnsTotalW = 0;
+  for (size_t i = 0; i < btnCount && i < met.btn_widths.size(); ++i) {
+    btnsTotalW += met.btn_widths[i] + (i > 0 ? met.btn_gap : 0);
+  }
+  int btnX = cardRight - btnsTotalW;
+  int btnY = rcAux.top + (met.row1_h - met.btn_h) / 2;
+
+  // Draw header text clipped before buttons
+  if (!met.header_text.empty()) {
+    float hdrMaxW = static_cast<float>((std::max)(40, btnX - cardLeft - static_cast<int>(sc(8))));
+    ComPtr<IDWriteTextLayout> hdrLayout;
+    if (SUCCEEDED(m_pD2D->m_pWriteFactory->CreateTextLayout(
+            met.header_text.c_str(), static_cast<UINT32>(met.header_text.size()),
+            hdrFmt.Get(), hdrMaxW, static_cast<float>(met.row1_h + 8), &hdrLayout)) &&
+        hdrLayout) {
+      std::vector<ComPtr<ID2D1SolidColorBrush>> hdrBrushes;
+      UINT32 off = 0;
+      for (const auto& sp : model.header) {
+        UINT32 len = static_cast<UINT32>(sp.text.size());
+        if (len > 0) {
+          uint32_t col = cMuted;
+          switch (sp.style) {
+            case 10: col = cBadgeBlue; break;
+            case 11: col = cBadgeGreen; break;
+            case 12: col = cMuted; break;
+            case 13: col = cMuted; break;
+            case 14: col = cYellow; break;
+            case 15: col = cBadgeGreen; break;
+            case 16: col = cRedText; break;
+            case 17: col = cMuted; break;
+            default: col = cTextNormal; break;
+          }
+          DWRITE_TEXT_RANGE rng{off, len};
+          if (sp.style == 10 || sp.style == 11) {
+            hdrLayout->SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD, rng);
+          }
+          auto br = makeBrush(col);
+          if (br) {
+            hdrLayout->SetDrawingEffect(br.Get(), rng);
+            hdrBrushes.push_back(br);
+          }
+        }
+        off += len;
+      }
+      DWRITE_TEXT_METRICS htm{};
+      float hy = static_cast<float>(rcAux.top);
+      if (SUCCEEDED(hdrLayout->GetMetrics(&htm))) {
+        hy = static_cast<float>(rcAux.top) +
+             (static_cast<float>(met.row1_h) - htm.height) * 0.5f;
+      }
+      m_pD2D->SetBrushColor(cTextNormal);
+      m_pD2D->dc->DrawTextLayout(
+          D2D1::Point2F(static_cast<float>(cardLeft), hy), hdrLayout.Get(),
+          m_pD2D->m_pBrush.Get(), D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+    }
+  }
+
+  // Draw 5 pill buttons
+  m_hasAiButtons = true;
+  int bx = btnX;
+  for (size_t i = 0; i < btnCount && i < 5 && i < met.btn_widths.size(); ++i) {
+    int bw = met.btn_widths[i];
+    CRect brc(bx, btnY, bx + bw, btnY + met.btn_h);
+    m_aiBtnRects[i] = brc;
+
+    bool hov = (static_cast<int>(i) == m_hoverAiBtn);
+    uint32_t bg = 0;
+    uint32_t fg = 0;
+    if (btns[i].kind == 1) {
+      bg = hov ? AiRgba(52, 132, 245) : AiRgba(37, 116, 232);
+      fg = AiRgba(255, 255, 255);
+    } else if (btns[i].kind == 2) {
+      bg = hov ? AiRgba(38, 168, 96) : AiRgba(26, 148, 80);
+      fg = AiRgba(255, 255, 255);
+    } else {
+      bg = dark ? (hov ? AiRgba(78, 86, 102) : AiRgba(56, 62, 74))
+                : (hov ? AiRgba(216, 224, 236) : AiRgba(234, 239, 246));
+      fg = dark ? AiRgba(232, 236, 242) : AiRgba(44, 52, 64);
+    }
+
+    D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(
+        D2D1::RectF(static_cast<float>(brc.left), static_cast<float>(brc.top),
+                    static_cast<float>(brc.right), static_cast<float>(brc.bottom)),
+        sc(4.0f), sc(4.0f));
+    m_pD2D->SetBrushColor(bg);
+    m_pD2D->dc->FillRoundedRectangle(rr, m_pD2D->m_pBrush.Get());
+
+    std::wstring lbl(btns[i].label);
+    ComPtr<IDWriteTextLayout> bl;
+    if (SUCCEEDED(m_pD2D->m_pWriteFactory->CreateTextLayout(
+            lbl.c_str(), static_cast<UINT32>(lbl.size()), hdrFmt.Get(),
+            static_cast<float>(bw), static_cast<float>(met.btn_h), &bl)) &&
+        bl) {
+      bl->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+      bl->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+      m_pD2D->SetBrushColor(fg);
+      m_pD2D->dc->DrawTextLayout(
+          D2D1::Point2F(static_cast<float>(brc.left), static_cast<float>(brc.top)),
+          bl.Get(), m_pD2D->m_pBrush.Get(),
+          D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+    }
+    bx += bw + met.btn_gap;
+  }
+
+  // --- Row 2: Shaded multi-line wrapped buffer + diff card ---
+  if (!met.body_text.empty() && met.row2_h > 0) {
+    CRect cardRc(cardLeft, rcAux.top + met.row2_top, cardRight,
+                 rcAux.top + met.row2_top + met.row2_h);
+    uint32_t cardBg = dark ? AiRgba(40, 44, 54, 235) : AiRgba(244, 247, 252, 245);
+    uint32_t cardBd = dark ? AiRgba(72, 80, 96, 200) : AiRgba(214, 222, 234, 220);
+
+    D2D1_ROUNDED_RECT crr = D2D1::RoundedRect(
+        D2D1::RectF(static_cast<float>(cardRc.left), static_cast<float>(cardRc.top),
+                    static_cast<float>(cardRc.right), static_cast<float>(cardRc.bottom)),
+        sc(6.0f), sc(6.0f));
+    m_pD2D->SetBrushColor(cardBg);
+    m_pD2D->dc->FillRoundedRectangle(crr, m_pD2D->m_pBrush.Get());
+    m_pD2D->SetBrushColor(cardBd);
+    m_pD2D->dc->DrawRoundedRectangle(crr, m_pD2D->m_pBrush.Get(), sc(1.0f));
+
+    float tx = static_cast<float>(cardRc.left + met.card_pad_x);
+    float ty = static_cast<float>(cardRc.top + met.card_pad_y);
+    float wrapW = static_cast<float>((std::max)(80, cardW - met.card_pad_x * 2));
+
+    ComPtr<IDWriteTextLayout> bodyLayout;
+    if (SUCCEEDED(m_pD2D->m_pWriteFactory->CreateTextLayout(
+            met.body_text.c_str(), static_cast<UINT32>(met.body_text.size()),
+            bodyFmt.Get(), wrapW, 2000.0f, &bodyLayout)) &&
+        bodyLayout) {
+      struct PillRange {
+        UINT32 start;
+        UINT32 len;
+        uint32_t bg;
+        uint32_t border;
+      };
+      std::vector<PillRange> pills;
+      std::vector<ComPtr<ID2D1SolidColorBrush>> bodyBrushes;
+
+      UINT32 off = 0;
+      for (const auto& sp : model.body) {
+        UINT32 len = static_cast<UINT32>(sp.text.size());
+        if (len > 0) {
+          DWRITE_TEXT_RANGE rng{off, len};
+          uint32_t fg = cTextNormal;
+          switch (sp.style) {
+            case 1:  // CurArrow ▸
+              fg = dark ? AiRgba(255, 190, 82) : AiRgba(218, 118, 0);
+              bodyLayout->SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, rng);
+              break;
+            case 2:  // DelCur (active strikethrough original)
+              fg = dark ? AiRgba(255, 146, 152) : AiRgba(185, 28, 42);
+              bodyLayout->SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, rng);
+              bodyLayout->SetStrikethrough(TRUE, rng);
+              pills.push_back({off, len,
+                               dark ? AiRgba(128, 36, 46, 215)
+                                    : AiRgba(254, 216, 220, 240),
+                               dark ? AiRgba(235, 92, 102, 220)
+                                    : AiRgba(226, 100, 110, 220)});
+              break;
+            case 3:  // AddCur (active bold green suggestion)
+              fg = dark ? AiRgba(116, 242, 162) : AiRgba(12, 132, 62);
+              bodyLayout->SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, rng);
+              pills.push_back({off, len,
+                               dark ? AiRgba(24, 96, 56, 215)
+                                    : AiRgba(208, 246, 222, 245),
+                               dark ? AiRgba(74, 206, 128, 220)
+                                    : AiRgba(52, 178, 104, 220)});
+              break;
+            case 4:  // DelPend (other pending strikethrough)
+              fg = dark ? AiRgba(236, 138, 142) : AiRgba(180, 56, 66);
+              bodyLayout->SetStrikethrough(TRUE, rng);
+              pills.push_back({off, len,
+                               dark ? AiRgba(92, 34, 40, 165)
+                                    : AiRgba(254, 232, 234, 220),
+                               0});
+              break;
+            case 5:  // AddPend (other pending green)
+              fg = dark ? AiRgba(110, 216, 150) : AiRgba(24, 142, 74);
+              break;
+            case 6:  // Accepted
+              fg = dark ? AiRgba(96, 210, 146) : AiRgba(20, 130, 72);
+              break;
+            case 7:  // Live Preedit inline
+              fg = dark ? AiRgba(114, 182, 255) : cAccent;
+              break;
+            default:
+              fg = cTextNormal;
+              break;
+          }
+          auto br = makeBrush(fg);
+          if (br) {
+            bodyLayout->SetDrawingEffect(br.Get(), rng);
+            bodyBrushes.push_back(br);
+          }
+        }
+        off += len;
+      }
+
+      // Draw per-span highlight pills behind text (supports wrapped multi-line spans)
+      for (const auto& p : pills) {
+        UINT32 count = 0;
+        bodyLayout->HitTestTextRange(p.start, p.len, tx, ty, nullptr, 0, &count);
+        if (count > 0) {
+          std::vector<DWRITE_HIT_TEST_METRICS> hms(count);
+          if (SUCCEEDED(bodyLayout->HitTestTextRange(p.start, p.len, tx, ty,
+                                                     hms.data(), count, &count))) {
+            for (UINT32 k = 0; k < count; ++k) {
+              D2D1_ROUNDED_RECT pr = D2D1::RoundedRect(
+                  D2D1::RectF(hms[k].left - sc(1.5f), hms[k].top,
+                              hms[k].left + hms[k].width + sc(1.5f),
+                              hms[k].top + hms[k].height),
+                  sc(3.0f), sc(3.0f));
+              m_pD2D->SetBrushColor(p.bg);
+              m_pD2D->dc->FillRoundedRectangle(pr, m_pD2D->m_pBrush.Get());
+              if (p.border) {
+                m_pD2D->SetBrushColor(p.border);
+                m_pD2D->dc->DrawRoundedRectangle(pr, m_pD2D->m_pBrush.Get(),
+                                                 sc(1.0f));
+              }
+            }
+          }
+        }
+      }
+
+      m_pD2D->SetBrushColor(cTextNormal);
+      m_pD2D->dc->DrawTextLayout(
+          D2D1::Point2F(tx, ty), bodyLayout.Get(), m_pD2D->m_pBrush.Get(),
+          D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+    }
+  }
+
+  return true;
+}
+
 bool WeaselPanel::_DrawPreedit(const Text& text, bool isPreedit) {
+  if (!isPreedit && IsAiBufAux(text.str)) {
+    return _DrawAiAuxCard(text);
+  }
   bool drawn = false;
   wstring const& t = text.str;
   PtTextFormat& pTextFormat = m_pD2D->pPreeditFormat;
@@ -975,10 +1334,14 @@ void WeaselPanel::_CaptureRect(CRect& rect) {
 void WeaselPanel::OnDestroy() {
   // ensure timers are cleared and then reset state
   _ClearTimers();
+  _CleanupAiSeqMap();
   if (GetCapture() == m_hWnd)
     ReleaseCapture();
 
   m_hoverIndex = -1;
+  m_hasAiButtons = false;
+  m_hoverAiBtn = -1;
+  m_pressedAiBtn = -1;
   m_layout.reset();
   ++m_layoutGeneration;
   // The next HWND starts with a small placeholder size.
@@ -1013,9 +1376,22 @@ LRESULT WeaselPanel::OnMouseMove(UINT uMsg, WPARAM wParam, LPARAM lParam) {
     }
     return 0;
   }
+  CPoint point(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+  if (m_hasAiButtons) {
+    int newHoverBtn = -1;
+    for (int i = 0; i < 5; ++i) {
+      if (m_aiBtnRects[i].PtInRect(point)) {
+        newHoverBtn = i;
+        break;
+      }
+    }
+    if (newHoverBtn != m_hoverAiBtn) {
+      m_hoverAiBtn = newHoverBtn;
+      RedrawWindow();
+    }
+  }
   if (m_style.hover_type == UIStyle::NONE)
     return 0;
-  CPoint point(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
   bool hovered = false;
   bool hover_index_change = false;
   CPoint ptScreen = point;
@@ -1076,6 +1452,19 @@ LRESULT WeaselPanel::OnLeftClickUp(UINT uMsg, WPARAM wParam, LPARAM lParam) {
     }
     return 0;
   }
+  CPoint point(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+  if (m_hasAiButtons && m_pressedAiBtn >= 0 && m_pressedAiBtn < 5) {
+    int idx = m_pressedAiBtn;
+    m_pressedAiBtn = -1;
+    if (m_aiBtnRects[idx].PtInRect(point)) {
+      size_t btnCount = 0;
+      const AiBtnDef* btns = GetAiBtnDefs(btnCount);
+      if (static_cast<size_t>(idx) < btnCount && m_aiActionCallback) {
+        m_aiActionCallback(btns[idx].keycode);
+      }
+      return 0;
+    }
+  }
   if (hide_candidates || m_candidateCount <= 0)
     return 0;
   const int highlighted = (m_ctx.cinfo.highlighted >= 0 &&
@@ -1084,7 +1473,6 @@ LRESULT WeaselPanel::OnLeftClickUp(UINT uMsg, WPARAM wParam, LPARAM lParam) {
                               : -1;
   if (highlighted < 0)
     return 0;
-  CPoint point(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
 
   ::KillTimer(m_hWnd, AUTOREV_TIMER);
   m_bar_scale = 1.0;
@@ -1113,13 +1501,21 @@ LRESULT WeaselPanel::OnLeftClickDown(UINT uMsg, WPARAM wParam, LPARAM lParam) {
     SetCapture(m_hWnd);
     return 0;
   }
+  CPoint point(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+  if (m_hasAiButtons) {
+    for (int i = 0; i < 5; ++i) {
+      if (m_aiBtnRects[i].PtInRect(point)) {
+        m_pressedAiBtn = i;
+        return 0;
+      }
+    }
+  }
   if (hide_candidates || m_candidateCount <= 0)
     return 0;
   const int highlighted = (m_ctx.cinfo.highlighted >= 0 &&
                            m_ctx.cinfo.highlighted < m_candidateCount)
                               ? m_ctx.cinfo.highlighted
                               : -1;
-  CPoint point(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
   auto padx = DPI_SCALE(m_style.hilite_padding_x);
   auto pady = DPI_SCALE(m_style.hilite_padding_y);
   // capture
@@ -1277,6 +1673,22 @@ LRESULT WeaselPanel::MsgHandler(HWND hwnd,
         m_autoHideTimer = 0;
         // hide the panel on auto-hide
         ShowWindow(SW_HIDE);
+        return 0;
+      } else if (wParam == AI_POLL_TIMER) {
+        if (m_pAiSeq) {
+          LONG64 cur = *m_pAiSeq;
+          if (cur != m_lastAiSeq) {
+            m_lastAiSeq = cur;
+            if (m_aiActionCallback) {
+              m_aiActionCallback(WEASEL_AI_KEY_POLL);
+            }
+          }
+        } else if (m_aiIsBusy) {
+          ++m_aiPollTick;
+          if ((m_aiPollTick % 4) == 0 && m_aiActionCallback) {
+            m_aiActionCallback(WEASEL_AI_KEY_POLL);
+          }
+        }
         return 0;
       }
   }

@@ -306,6 +306,9 @@ void CCandidateList::StartUI() {
                               bool* const next, bool* const scroll_next) {
       _tsf->HandleUICallback(sel, hov, next, scroll_next);
     });
+  if (!_ui->aiActionCallback())
+    _ui->SetAiActionCallback(
+        [this](uint32_t keycode) { _tsf->HandleAiAction(keycode); });
   if (FAILED(pUIElementMgr->BeginUIElement(this, &_pbShow, &uiid)))
     return;
   _uiStarted = true;
@@ -455,4 +458,23 @@ void WeaselTSF::HandleUICallback(size_t* const sel,
     _HandleMouseHoverEvent(*hov);
   else if (next || scroll_next)
     _HandleMousePageEvent(next, scroll_next);
+}
+
+void WeaselTSF::HandleAiAction(uint32_t keycode) {
+  if (!_EnsureServerConnected())
+    return;
+  com_ptr<ITfContext> ctx = _pEditSessionContext;
+  if (!ctx)
+    ctx = _GetUIContextDocument();
+  if (!ctx) {
+    com_ptr<ITfDocumentMgr> docMgr;
+    if (_pThreadMgr && SUCCEEDED(_pThreadMgr->GetFocus(&docMgr)) && docMgr) {
+      docMgr->GetTop(&ctx);
+    }
+  }
+  KeyEvent ke(keycode, 0);
+  m_client.ProcessKeyEvent(ke);
+  if (ctx) {
+    _UpdateComposition(ctx);
+  }
 }

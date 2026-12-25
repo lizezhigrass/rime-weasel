@@ -1,4 +1,5 @@
 #include "StandardLayout.h"
+#include "AiBufferUi.h"
 
 using namespace weasel;
 
@@ -16,6 +17,10 @@ wstring FormatCandidateLabel(const wstring& label, const wchar_t* format) {
 CSize StandardLayout::_GetPreeditSize(const Text& text,
                                       ComPtr<IDWriteTextFormat1>& pTextFormat) {
   const wstring& preedit = text.str;
+  if (IsAiBufAux(preedit)) {
+    AiCardMetrics m = MeasureAiAuxCard(preedit, _style, _pD2D);
+    return CSize(m.total_w, m.total_h);
+  }
   const vector<TextAttribute>& attrs = text.attributes;
   CSize size(0, 0);
   if (!preedit.empty()) {

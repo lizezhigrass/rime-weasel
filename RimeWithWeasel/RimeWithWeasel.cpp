@@ -12,141 +12,301 @@
 #include <vector>
 #include <regex>
 #include <rime_api.h>
+#include <ai_buffer_ffi.h>
+#include <sddl.h>
+#include <shellapi.h>
 
 namespace {
-// AI Buffer unified-window bridge helpers:
-// 1) Reads %APPDATA%\Rime\lua\ai_buffer_state.txt (cached 80ms) to check pass=1
-// 2) Writes exact TSF caret rect from UpdateInputPosition to lua\ai_buffer_caret.txt
-// 3) Suppresses native Weasel candidate rendering when ai_buffer is active so our
-//    unified split-pane window replaces it with zero overlap.
-bool _IsAiBufferPassThrough() {
-  static ULONGLONG last_tick = 0;
-  static bool cached_pass = false;
-  ULONGLONG now = GetTickCount64();
-  if (now - last_tick < 80)
-    return cached_pass;
-  last_tick = now;
-  cached_pass = false;
-  try {
-    fs::path state_path = WeaselUserDataPath() / L"lua" / L"ai_buffer_state.txt";
-    std::ifstream ifs(state_path);
-    if (ifs.is_open()) {
-      std::string line;
-      std::getline(ifs, line);
-      cached_pass = (line.find("pass=1") != std::string::npos);
+// Native in-process AI Buffer FFI bridge (replaces external daemon & Lua IPC).
+// Dynamically loads ai_buffer_ffi.dll from WeaselServer's directory (or Rime/lua),
+// processes all AI buffer state transitions synchronously, returns commits via
+// Weasel's native TSF `commit=` IPC, and publishes async AI completions via an
+// 8-byte cross-process shared sequence number.
+struct NativeAiBridge {
+  HMODULE mod = nullptr;
+  AiBufferHandle* handle = nullptr;
+  HANDLE hSeqMap = nullptr;
+  volatile LONG64* pSeq = nullptr;
+  bool init_attempted = false;
+
+  PFN_ai_buf_create p_create = nullptr;
+  PFN_ai_buf_destroy p_destroy = nullptr;
+  PFN_ai_buf_set_wakeup_callback p_set_wakeup = nullptr;
+  PFN_ai_buf_drain_wakeup p_drain = nullptr;
+  PFN_ai_buf_reload_config p_reload = nullptr;
+  PFN_ai_buf_is_process_excluded p_excluded = nullptr;
+  PFN_ai_buf_set_live_preedit p_set_preedit = nullptr;
+  PFN_ai_buf_append p_append = nullptr;
+  PFN_ai_buf_op p_op = nullptr;
+  PFN_ai_buf_has_buf p_has_buf = nullptr;
+  PFN_ai_buf_has_pend p_has_pend = nullptr;
+  PFN_ai_buf_is_busy p_is_busy = nullptr;
+  PFN_ai_buf_is_visible p_is_visible = nullptr;
+  PFN_ai_buf_take_commit p_take_commit = nullptr;
+  PFN_ai_buf_free_str p_free_str = nullptr;
+  PFN_ai_buf_emit_panel p_emit_panel = nullptr;
+
+  static void OnWakeup(void* userdata) {
+    auto* self = reinterpret_cast<NativeAiBridge*>(userdata);
+    if (self && self->pSeq) {
+      InterlockedIncrement64(self->pSeq);
     }
-  } catch (...) {
   }
-  return cached_pass;
+
+  void InitSeqMap() {
+    if (pSeq)
+      return;
+    SECURITY_ATTRIBUTES sa{};
+    PSECURITY_DESCRIPTOR pd = nullptr;
+    if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"S:(ML;;NW;;;LW)D:(A;;GA;;;SY)(A;;GA;;;WD)(A;;GA;;;AC)",
+            SDDL_REVISION_1, &pd, nullptr)) {
+      sa.nLength = sizeof(sa);
+      sa.lpSecurityDescriptor = pd;
+      sa.bInheritHandle = FALSE;
+    }
+    std::wstring mapName = weasel::GetAiBufferSeqMapName();
+    hSeqMap = CreateFileMappingW(INVALID_HANDLE_VALUE, pd ? &sa : nullptr,
+                                 PAGE_READWRITE, 0, 64, mapName.c_str());
+    if (pd)
+      LocalFree(pd);
+    if (hSeqMap) {
+      pSeq = reinterpret_cast<volatile LONG64*>(
+          MapViewOfFile(hSeqMap, FILE_MAP_ALL_ACCESS, 0, 0, 64));
+      if (pSeq)
+        InterlockedExchange64(pSeq, 1);
+    }
+  }
+
+  void EnsureInit() {
+    if (init_attempted)
+      return;
+    init_attempted = true;
+    InitSeqMap();
+
+    wchar_t exePath[MAX_PATH] = {0};
+    GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+    fs::path exeDir = fs::path(exePath).parent_path();
+    fs::path luaDir = WeaselUserDataPath() / L"lua";
+
+    std::vector<fs::path> candidates = {
+        exeDir / L"ai_buffer_ffi.dll",
+        luaDir / L"ai_buffer_ffi.dll",
+    };
+    for (const auto& c : candidates) {
+      if (fs::exists(c)) {
+        mod = LoadLibraryW(c.c_str());
+        if (mod)
+          break;
+      }
+    }
+    if (!mod)
+      return;
+
+#define LOAD_SYM(field, sym) \
+  field = reinterpret_cast<decltype(field)>(GetProcAddress(mod, #sym))
+    LOAD_SYM(p_create, ai_buf_create);
+    LOAD_SYM(p_destroy, ai_buf_destroy);
+    LOAD_SYM(p_set_wakeup, ai_buf_set_wakeup_callback);
+    LOAD_SYM(p_drain, ai_buf_drain_wakeup);
+    LOAD_SYM(p_reload, ai_buf_reload_config);
+    LOAD_SYM(p_excluded, ai_buf_is_process_excluded);
+    LOAD_SYM(p_set_preedit, ai_buf_set_live_preedit);
+    LOAD_SYM(p_append, ai_buf_append);
+    LOAD_SYM(p_op, ai_buf_op);
+    LOAD_SYM(p_has_buf, ai_buf_has_buf);
+    LOAD_SYM(p_has_pend, ai_buf_has_pend);
+    LOAD_SYM(p_is_busy, ai_buf_is_busy);
+    LOAD_SYM(p_is_visible, ai_buf_is_visible);
+    LOAD_SYM(p_take_commit, ai_buf_take_commit);
+    LOAD_SYM(p_free_str, ai_buf_free_str);
+    LOAD_SYM(p_emit_panel, ai_buf_emit_panel);
+#undef LOAD_SYM
+
+    if (!p_create || !p_destroy || !p_drain || !p_append || !p_op ||
+        !p_has_buf || !p_has_pend || !p_is_visible || !p_take_commit ||
+        !p_free_str || !p_emit_panel) {
+      FreeLibrary(mod);
+      mod = nullptr;
+      return;
+    }
+
+    std::string luaDirU8 = wtou8(luaDir.wstring());
+    handle = p_create(luaDirU8.c_str());
+    if (handle && p_set_wakeup) {
+      p_set_wakeup(handle, &NativeAiBridge::OnWakeup, this);
+    }
+  }
+
+  bool Ready() {
+    EnsureInit();
+    return handle != nullptr;
+  }
+
+  void BumpSeq() {
+    if (pSeq)
+      InterlockedIncrement64(pSeq);
+  }
+
+  bool Drain() {
+    if (!Ready())
+      return false;
+    return p_drain(handle);
+  }
+
+  bool IsExcluded(const char* app) {
+    if (!Ready() || !p_excluded || !app || !app[0])
+      return false;
+    return p_excluded(handle, app);
+  }
+
+  bool HasBuf() { return Ready() && p_has_buf(handle); }
+  bool HasPend() { return Ready() && p_has_pend(handle); }
+  bool IsVisible() { return Ready() && p_is_visible(handle); }
+
+  void SetPreedit(const char* pre) {
+    if (Ready() && p_set_preedit)
+      p_set_preedit(handle, pre ? pre : "");
+  }
+
+  void Append(const char* txt, bool auto_check) {
+    if (Ready() && txt && txt[0]) {
+      p_append(handle, txt, auto_check);
+      BumpSeq();
+    }
+  }
+
+  void Op(const char* op) {
+    if (Ready() && op && op[0]) {
+      p_op(handle, op);
+      BumpSeq();
+    }
+  }
+
+  std::string TakeCommit() {
+    if (!Ready())
+      return {};
+    char* s = p_take_commit(handle);
+    if (!s)
+      return {};
+    std::string res(s);
+    p_free_str(s);
+    return res;
+  }
+
+  std::wstring BuildAuxWire() {
+    if (!Ready())
+      return {};
+    std::wstring wire = WEASEL_AI_AUX_MAGIC;
+    struct Ctx {
+      std::wstring* out;
+    } ctx{&wire};
+    auto cb = [](const char* text_utf8, int style, void* userdata) {
+      auto* c = reinterpret_cast<Ctx*>(userdata);
+      if (!c || !text_utf8)
+        return;
+      if (style < 0)
+        style = 0;
+      if (style > 25)
+        style = 25;
+      c->out->push_back(static_cast<wchar_t>(L'A' + style));
+      std::wstring w = u8tow(text_utf8);
+      for (wchar_t ch : w) {
+        if (ch == L'\x01' || ch == L'\x02' || ch == L'\r' || ch == L'\n')
+          continue;
+        c->out->push_back(ch);
+      }
+      c->out->push_back(WEASEL_AI_AUX_SEP);
+    };
+    p_emit_panel(handle, cb, &ctx);
+    return wire;
+  }
+
+  void OpenSettings() {
+    wchar_t exePath[MAX_PATH] = {0};
+    GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+    fs::path exe = fs::path(exePath).parent_path() / L"ai_buffer_settings.exe";
+    if (!fs::exists(exe)) {
+      exe = WeaselUserDataPath() / L"lua" / L"ai_buffer_daemon.exe";
+    }
+    if (fs::exists(exe)) {
+      ShellExecuteW(nullptr, L"open", exe.c_str(), L"--settings-only", nullptr,
+                    SW_SHOWNORMAL);
+    } else {
+      fs::path cfg = WeaselUserDataPath() / L"lua" / L"ai_buffer_config.json";
+      ShellExecuteW(nullptr, L"open", cfg.c_str(), nullptr, nullptr,
+                    SW_SHOWNORMAL);
+    }
+  }
+};
+
+static NativeAiBridge g_ai;
+static bool g_ai_bypass_commit_once = false;
+static bool g_ai_force_auto_check_once = false;
+
+const char* _MapNumpadKey(UINT kc) {
+  switch (kc) {
+    case ibus::KP_0: return "0";
+    case ibus::KP_1: return "1";
+    case ibus::KP_2: return "2";
+    case ibus::KP_3: return "3";
+    case ibus::KP_4: return "4";
+    case ibus::KP_5: return "5";
+    case ibus::KP_6: return "6";
+    case ibus::KP_7: return "7";
+    case ibus::KP_8: return "8";
+    case ibus::KP_9: return "9";
+    case ibus::KP_Decimal: return ".";
+    case ibus::KP_Add: return "+";
+    case ibus::KP_Subtract: return "-";
+    case ibus::KP_Multiply: return "*";
+    case ibus::KP_Divide: return "/";
+    case ibus::KP_Equal: return "=";
+    case ibus::KP_Separator: return ",";
+    default: return nullptr;
+  }
 }
 
-bool _IsAiBufferActive(RimeApi* api, RimeSessionId session_id) {
-  if (!api || !session_id)
+bool _ShouldSkipBufferCommit(const char* text) {
+  if (!text || !text[0])
+    return true;
+  const unsigned char* u = reinterpret_cast<const unsigned char*>(text);
+  // Skip special wanxiang stats/command markers (※, ◉, ─)
+  if ((u[0] == 0xE2 && u[1] == 0x80 && u[2] == 0xBB) ||
+      (u[0] == 0xE2 && u[1] == 0x97 && u[2] == 0x89) ||
+      (u[0] == 0xE2 && u[1] == 0x94 && u[2] == 0x80)) {
+    return true;
+  }
+  return false;
+}
+
+bool _IsSessionAiActive(RimeApi* api, RimeSessionId session_id) {
+  if (!api || !session_id || !g_ai.Ready())
     return false;
   if (!api->get_option(session_id, "ai_buffer"))
     return false;
-  if (api->get_option(session_id, "ascii_mode"))
-    return false;
-  if (_IsAiBufferPassThrough())
-    return false;
+  char app_name[128] = {0};
+  if (api->get_property(session_id, "client_app", app_name,
+                        sizeof(app_name) - 1)) {
+    if (g_ai.IsExcluded(app_name))
+      return false;
+  }
+  if (api->get_option(session_id, "ascii_mode")) {
+    return g_ai.HasBuf();
+  }
   return true;
 }
 
-void _WriteAiBufferCaretRect(RECT const& rc, WeaselSessionId ipc_id) {
-  if ((rc.right <= rc.left && rc.bottom <= rc.top) ||
-      rc.left < -10000 || rc.top < -10000)
-    return;
-  static RECT last_rc = {0, 0, 0, 0};
-  static WeaselSessionId last_ipc_id = 0;
-  if (ipc_id == last_ipc_id &&
-      rc.left == last_rc.left && rc.top == last_rc.top &&
-      rc.right == last_rc.right && rc.bottom == last_rc.bottom)
-    return;
-  last_rc = rc;
-  last_ipc_id = ipc_id;
-  try {
-    fs::path caret_path = WeaselUserDataPath() / L"lua" / L"ai_buffer_caret.txt";
-    fs::path tmp_path = caret_path;
-    tmp_path += L".tmp";
-    std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
-    if (ofs.is_open()) {
-      ofs << rc.left << "," << rc.top << "," << rc.right << "," << rc.bottom
-          << "\n";
-      ofs.close();
-      MoveFileExW(tmp_path.c_str(), caret_path.c_str(),
-                  MOVEFILE_REPLACE_EXISTING);
-    }
-  } catch (...) {
+bool _IsRimeComposingNow(RimeApi* api, RimeSessionId session_id) {
+  if (!api || !session_id)
+    return false;
+  RIME_STRUCT(RimeStatus, st);
+  bool comp = false;
+  if (api->get_status(session_id, &st)) {
+    comp = !!st.is_composing;
+    api->free_status(&st);
   }
-}
-
-std::string _AiJsonEscape(const char* s) {
-  if (!s)
-    return "";
-  std::string out;
-  for (const unsigned char* p = reinterpret_cast<const unsigned char*>(s); *p;
-       ++p) {
-    unsigned char c = *p;
-    if (c == '\\')
-      out += "\\\\";
-    else if (c == '"')
-      out += "\\\"";
-    else if (c == '\r')
-      out += "\\r";
-    else if (c == '\n')
-      out += "\\n";
-    else if (c == '\t')
-      out += "\\t";
-    else if (c < 0x20)
-      continue;
-    else
-      out.push_back(static_cast<char>(c));
-  }
-  return out;
-}
-
-void _WriteAiBufferPreedit(bool is_composing, RimeContext const* ctx) {
-  static std::string last_payload;
-  std::string payload;
-  if (!is_composing || !ctx) {
-    payload =
-        "{\"op\":\"preedit\",\"text\":\"\",\"cands\":[],\"sel\":0,\"page\":0,"
-        "\"has_next\":false}";
-  } else {
-    const char* pre = ctx->composition.preedit ? ctx->composition.preedit : "";
-    payload.reserve(512);
-    payload += "{\"op\":\"preedit\",\"text\":\"";
-    payload += _AiJsonEscape(pre);
-    payload += "\",\"cands\":[";
-    for (int i = 0; i < ctx->menu.num_candidates; ++i) {
-      if (i > 0)
-        payload += ",";
-      payload += "{\"t\":\"";
-      payload += _AiJsonEscape(ctx->menu.candidates[i].text);
-      payload += "\",\"c\":\"";
-      payload += _AiJsonEscape(ctx->menu.candidates[i].comment);
-      payload += "\"}";
-    }
-    payload += "],\"sel\":";
-    payload += std::to_string(ctx->menu.highlighted_candidate_index);
-    payload += ",\"page\":";
-    payload += std::to_string(ctx->menu.page_no);
-    payload += ",\"has_next\":";
-    payload += (!ctx->menu.is_last_page ? "true" : "false");
-    payload += "}";
-  }
-  if (payload == last_payload)
-    return;
-  last_payload = payload;
-  try {
-    fs::path qpath = WeaselUserDataPath() / L"lua" / L"ai_buffer_queue.jsonl";
-    std::ofstream ofs(qpath, std::ios::binary | std::ios::app);
-    if (ofs.is_open()) {
-      ofs << payload << "\n";
-      ofs.close();
-    }
-  } catch (...) {
-  }
+  return comp;
 }
 }  // namespace
 
@@ -409,6 +569,137 @@ BOOL RimeWithWeaselHandler::ProcessKeyEvent(KeyEvent keyEvent,
   if (m_disabled)
     return FALSE;
   RimeSessionId session_id = to_session_id(ipc_id);
+
+  g_ai.Drain();
+  g_ai_bypass_commit_once = false;
+  g_ai_force_auto_check_once = false;
+
+  // Synthetic internal AI actions sent from WeaselTSF / WeaselPanel
+  if (keyEvent.keycode >= WEASEL_AI_KEY_POLL &&
+      keyEvent.keycode <= WEASEL_AI_KEY_BTN_SETTINGS) {
+    switch (keyEvent.keycode) {
+      case WEASEL_AI_KEY_POLL:
+        break;
+      case WEASEL_AI_KEY_BTN_CHECK:
+        g_ai.Op("check");
+        break;
+      case WEASEL_AI_KEY_BTN_POLISH:
+        g_ai.Op("polish");
+        break;
+      case WEASEL_AI_KEY_BTN_COMMIT:
+        g_ai.Op("commit_raw");
+        break;
+      case WEASEL_AI_KEY_BTN_CLEAR:
+        rime_api->clear_composition(session_id);
+        g_ai.Op("clear");
+        break;
+      case WEASEL_AI_KEY_BTN_SETTINGS:
+        g_ai.OpenSettings();
+        break;
+      default:
+        break;
+    }
+    _Respond(ipc_id, eat);
+    _UpdateUI(ipc_id);
+    m_active_session = ipc_id;
+    return TRUE;
+  }
+
+  bool isRelease = !!(keyEvent.mask & ibus::Modifier::RELEASE_MASK);
+  bool aiActive = _IsSessionAiActive(rime_api, session_id);
+  if (aiActive && !isRelease) {
+    bool isAscii = !!rime_api->get_option(session_id, "ascii_mode");
+    bool isComposing = !isAscii && _IsRimeComposingNow(rime_api, session_id);
+    bool ctrl = !!(keyEvent.mask & ibus::Modifier::CONTROL_MASK);
+    bool alt = !!(keyEvent.mask & ibus::Modifier::ALT_MASK);
+    bool shift = !!(keyEvent.mask & ibus::Modifier::SHIFT_MASK);
+    UINT kc = keyEvent.keycode;
+
+    if (!isComposing) {
+      if (g_ai.HasBuf()) {
+        const char* op = nullptr;
+        if (!ctrl && !alt && !shift && kc == ibus::Escape) {
+          op = "clear";
+        } else if (!ctrl && !alt && !shift && kc == ibus::BackSpace) {
+          op = "backspace";
+        } else if (ctrl && !alt && !shift && kc == ibus::BackSpace) {
+          op = "backspace_word";
+        } else if (!ctrl && !alt && g_ai.HasPend() &&
+                   (kc == ibus::Tab || kc == 0xFE20 /* ISO_Left_Tab */)) {
+          op = (shift || kc == 0xFE20) ? "buf_shift_tab" : "buf_tab";
+        } else if (!ctrl && !alt && !shift && kc == ibus::space) {
+          op = "buf_space";
+        } else if (!ctrl && !alt && !shift &&
+                   (kc == ibus::Return || kc == ibus::KP_Enter)) {
+          op = "buf_enter";
+        } else if (ctrl && !alt && !shift &&
+                   (kc == ibus::Return || kc == ibus::KP_Enter)) {
+          op = "check";
+        } else if (ctrl && shift && !alt &&
+                   (kc == ibus::Return || kc == ibus::KP_Enter)) {
+          op = "commit_raw";
+        } else if (alt && !ctrl && !shift) {
+          if (kc == 'y' || kc == 'Y') op = "ai_accept";
+          else if (kc == 'n' || kc == 'N') op = "ai_skip";
+          else if (kc == 'a' || kc == 'A') op = "ai_accept_all";
+          else if (kc == 'p' || kc == 'P') op = "ai_toggle_polish";
+          else if (kc == 'r' || kc == 'R') op = "polish";
+          else if (kc == ibus::Left) op = "ai_prev";
+          else if (kc == ibus::Right) op = "ai_next";
+        }
+        if (op) {
+          g_ai.Op(op);
+          _Respond(ipc_id, eat);
+          _UpdateUI(ipc_id);
+          m_active_session = ipc_id;
+          return TRUE;
+        }
+      }
+
+      if (!ctrl && !alt) {
+        if (const char* kp = _MapNumpadKey(kc)) {
+          g_ai.Append(kp, false);
+          _Respond(ipc_id, eat);
+          _UpdateUI(ipc_id);
+          m_active_session = ipc_id;
+          return TRUE;
+        }
+        if (isAscii && g_ai.HasBuf()) {
+          if (kc >= 0x21 && kc <= 0x7E) {
+            char ch[2] = {static_cast<char>(kc), '\0'};
+            g_ai.Append(ch, false);
+            _Respond(ipc_id, eat);
+            _UpdateUI(ipc_id);
+            m_active_session = ipc_id;
+            return TRUE;
+          }
+        } else if (!isAscii && !shift && kc >= '0' && kc <= '9') {
+          char dg[2] = {static_cast<char>(kc), '\0'};
+          g_ai.Append(dg, false);
+          _Respond(ipc_id, eat);
+          _UpdateUI(ipc_id);
+          m_active_session = ipc_id;
+          return TRUE;
+        }
+      }
+    } else {
+      // Composing in Chinese mode: support Ctrl+Shift+Enter emergency raw commit
+      // and Ctrl+Enter append + immediate AI check.
+      if (ctrl && shift && !alt &&
+          (kc == ibus::Return || kc == ibus::KP_Enter)) {
+        g_ai_bypass_commit_once = true;
+      } else if (ctrl && !shift && !alt &&
+                 (kc == ibus::Return || kc == ibus::KP_Enter)) {
+        g_ai_force_auto_check_once = true;
+        rime_api->commit_composition(session_id);
+        _Respond(ipc_id, eat);
+        _UpdateUI(ipc_id);
+        m_active_session = ipc_id;
+        return TRUE;
+      }
+    }
+  }
+
   Bool handled = rime_api->process_key(session_id, keyEvent.keycode,
                                        expand_ibus_modifier(keyEvent.mask));
   // vim_mode when keydown only
@@ -506,7 +797,6 @@ void RimeWithWeaselHandler::UpdateInputPosition(RECT const& rc,
   DLOG(INFO) << "Update input position: (" << rc.left << ", " << rc.top
              << "), ipc_id = " << ipc_id
              << ", m_active_session = " << m_active_session;
-  _WriteAiBufferCaretRect(rc, ipc_id);
   if (m_ui)
     m_ui->UpdateInputPosition(rc);
   if (m_disabled)
@@ -682,9 +972,7 @@ void RimeWithWeaselHandler::_UpdateUI(WeaselSessionId ipc_id) {
   else
     session_status.style.client_caps &= ~INLINE_PREEDIT_CAPABLE;
 
-  if (_IsAiBufferActive(rime_api, session_id)) {
-    m_ui->Hide();
-  } else if (!_ShowMessage(weasel_context, weasel_status)) {
+  if (!_ShowMessage(weasel_context, weasel_status)) {
     m_ui->Hide();
     m_ui->Update(weasel_context, weasel_status);
   }
@@ -894,25 +1182,51 @@ bool RimeWithWeaselHandler::_Respond(WeaselSessionId ipc_id, EatLine eat) {
 
   SessionStatus& session_status = get_session_status(ipc_id);
   RimeSessionId session_id = session_status.session_id;
+  bool ai_active = _IsSessionAiActive(rime_api, session_id);
+  bool emitted_commit = false;
+
   RIME_STRUCT(RimeCommit, commit);
   if (rime_api->get_commit(session_id, &commit)) {
-    actions.push_back("commit");
-    std::wstring commit_text_w = escape_string(u8tow(commit.text));
-    body.append(L"commit=").append(commit_text_w).append(L"\n");
+    if (ai_active && !g_ai_bypass_commit_once &&
+        !_ShouldSkipBufferCommit(commit.text)) {
+      g_ai.Append(commit.text, g_ai_force_auto_check_once);
+    } else {
+      actions.push_back("commit");
+      std::wstring commit_text_w = escape_string(u8tow(commit.text));
+      body.append(L"commit=").append(commit_text_w).append(L"\n");
+      emitted_commit = true;
+    }
     rime_api->free_commit(&commit);
   }
+  g_ai_bypass_commit_once = false;
+  g_ai_force_auto_check_once = false;
+
+  if (!emitted_commit) {
+    std::string ai_commit = g_ai.TakeCommit();
+    if (!ai_commit.empty()) {
+      actions.push_back("commit");
+      std::wstring commit_text_w = escape_string(u8tow(ai_commit.c_str()));
+      body.append(L"commit=").append(commit_text_w).append(L"\n");
+      emitted_commit = true;
+    }
+  }
+
+  // Re-evaluate ai_active after possible append/commit
+  ai_active = _IsSessionAiActive(rime_api, session_id);
+  bool ai_visible = ai_active && g_ai.IsVisible();
 
   bool is_composing = false;
   RIME_STRUCT(RimeStatus, status);
   static const std::wstring Bool_wstring[] = {L"0", L"1"};
   if (rime_api->get_status(session_id, &status)) {
     is_composing = !!status.is_composing;
+    bool effective_composing = is_composing || ai_visible;
     actions.push_back("status");
     body.append(L"status.ascii_mode=")
         .append(Bool_wstring[!!status.is_ascii_mode])
         .append(L"\n")
         .append(L"status.composing=")
-        .append(Bool_wstring[!!status.is_composing])
+        .append(Bool_wstring[effective_composing])
         .append(L"\n")
         .append(L"status.disabled=")
         .append(Bool_wstring[!!status.is_disabled])
@@ -936,13 +1250,30 @@ bool RimeWithWeaselHandler::_Respond(WeaselSessionId ipc_id, EatLine eat) {
   }
 
   RIME_STRUCT(RimeContext, ctx);
-  bool suppress_native_ui = _IsAiBufferActive(rime_api, session_id);
-  if (suppress_native_ui) {
-    if (is_composing && rime_api->get_context(session_id, &ctx)) {
-      _WriteAiBufferPreedit(true, &ctx);
+  bool use_ai_panel = ai_active && (ai_visible || is_composing);
+  if (use_ai_panel) {
+    bool has_ctx = !!rime_api->get_context(session_id, &ctx);
+    const char* pre_u8 =
+        (has_ctx && is_composing && ctx.composition.preedit)
+            ? ctx.composition.preedit
+            : "";
+    g_ai.SetPreedit(pre_u8);
+
+    std::wstring aux_wire = g_ai.BuildAuxWire();
+    actions.push_back("ctx");
+    body.append(L"ctx.aux=").append(escape_string(aux_wire)).append(L"\n");
+
+    if (has_ctx && ctx.menu.num_candidates > 0) {
+      CandidateInfo cinfo;
+      _GetCandidateInfo(cinfo, ctx);
+      std::wstringstream ss;
+      boost::archive::text_woarchive oa(ss);
+      oa << cinfo;
+      auto s = ss.str();
+      body.append(L"ctx.cand=").append(std::move(s)).append(L"\n");
+    }
+    if (has_ctx) {
       rime_api->free_context(&ctx);
-    } else {
-      _WriteAiBufferPreedit(false, nullptr);
     }
   } else if (rime_api->get_context(session_id, &ctx)) {
     bool has_candidates = ctx.menu.num_candidates > 0;
@@ -1055,7 +1386,7 @@ bool RimeWithWeaselHandler::_Respond(WeaselSessionId ipc_id, EatLine eat) {
   // configuration information
   actions.push_back("config");
   body.append(L"config.inline_preedit=")
-      .append(std::to_wstring((int)session_status.style.inline_preedit))
+      .append(std::to_wstring(use_ai_panel ? 0 : (int)session_status.style.inline_preedit))
       .append(L"\n");
 
   // style

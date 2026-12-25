@@ -18,7 +18,8 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, GetWindowTextLengthW,
-    GetWindowTextW, IsWindow, LoadCursorW, LoadIconW, PostMessageW, RegisterClassW, SendMessageW,
+    GetWindowTextW, IsWindow, LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage,
+    RegisterClassW, SendMessageW,
     SetForegroundWindow, SetWindowLongPtrW, SetWindowTextW, ShowWindow, BM_GETCHECK, BM_SETCHECK,
     BS_AUTOCHECKBOX, BS_AUTORADIOBUTTON, BS_GROUPBOX, BS_PUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL,
     CB_GETLBTEXT, CB_GETLBTEXTLEN, CB_RESETCONTENT, CB_SETCURSEL, CBS_DROPDOWNLIST,
@@ -875,7 +876,11 @@ unsafe extern "system" fn settings_wnd_proc(
             if !boxed.font_bold.is_null() {
                 DeleteObject(boxed.font_bold as _);
             }
-            PostMessageW(owner, WM_APP_SETTINGS_CLOSED, 0, 0);
+            if owner.is_null() {
+                PostQuitMessage(0);
+            } else {
+                PostMessageW(owner, WM_APP_SETTINGS_CLOSED, 0, 0);
+            }
             return 0;
         }
         _ => {}

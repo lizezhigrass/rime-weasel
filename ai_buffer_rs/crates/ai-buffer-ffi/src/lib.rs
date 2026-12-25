@@ -10,6 +10,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub type AiSpanCallback = extern "C" fn(text_utf8: *const c_char, style: c_int, userdata: *mut c_void);
+pub type AiWakeupCallback = extern "C" fn(userdata: *mut c_void);
 
 struct AiDoneItem {
     gen: u64,
@@ -21,6 +22,7 @@ struct AiDoneItem {
 struct SharedWakeup {
     #[cfg(target_os = "linux")]
     efd: c_int,
+    wakeup_cb: Mutex<Option<(AiWakeupCallback, usize)>>,
     ai_done: Mutex<Vec<AiDoneItem>>,
     auto_check_gen: Mutex<u64>,
     auto_check_due: Mutex<bool>,
@@ -33,6 +35,7 @@ impl SharedWakeup {
         Self {
             #[cfg(target_os = "linux")]
             efd,
+            wakeup_cb: Mutex::new(None),
             ai_done: Mutex::new(Vec::new()),
             auto_check_gen: Mutex::new(0),
             auto_check_due: Mutex::new(false),
@@ -46,6 +49,10 @@ impl SharedWakeup {
             unsafe {
                 libc::write(self.efd, &val as *const u64 as *const c_void, 8);
             }
+        }
+        let cb_opt = self.wakeup_cb.lock().ok().and_then(|g| *g);
+        if let Some((cb, ud)) = cb_opt {
+            cb(ud as *mut c_void);
         }
     }
 
@@ -93,6 +100,9 @@ impl AiBufferHandle {
         if !p.api_base.is_empty() && (!p.resolved_api_key.is_empty() || p.is_local) {
             ai_client.prewarm(&p.api_base);
         }
+        #[cfg(windows)]
+        log_msg(&paths.log_path, "ai_buffer_ffi initialized (Windows native Weasel)");
+        #[cfg(not(windows))]
         log_msg(&paths.log_path, "ai_buffer_ffi initialized (Linux native fcitx5-rime)");
 
         Self {
@@ -209,6 +219,49 @@ pub unsafe extern "C" fn ai_buf_destroy(h: *mut AiBufferHandle) {
     if !h.is_null() {
         drop(Box::from_raw(h));
     }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ai_buf_set_wakeup_callback(
+    h: *mut AiBufferHandle,
+    cb: Option<AiWakeupCallback>,
+    userdata: *mut c_void,
+) {
+    if h.is_null() {
+        return;
+    }
+    let handle = &*h;
+    if let Ok(mut g) = handle.shared.wakeup_cb.lock() {
+        *g = cb.map(|f| (f, userdata as usize));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ai_buf_is_process_excluded(
+    h: *mut AiBufferHandle,
+    proc_name_utf8: *const c_char,
+) -> bool {
+    if h.is_null() {
+        return false;
+    }
+    let handle = &mut *h;
+    handle.maybe_hot_reload();
+    let name = cstr_to_string(proc_name_utf8);
+    handle.cfg.is_process_excluded(&name)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ai_buf_set_live_preedit(
+    h: *mut AiBufferHandle,
+    preedit_utf8: *const c_char,
+) {
+    if h.is_null() {
+        return;
+    }
+    let handle = &mut *h;
+    let raw = cstr_to_string(preedit_utf8);
+    let clean = raw.trim_end_matches('\u{2038}').replace('\u{2038}', "|");
+    handle.state.live_preedit = clean;
 }
 
 #[no_mangle]

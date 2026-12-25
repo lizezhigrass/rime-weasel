@@ -35,6 +35,7 @@ class WeaselPanel {
 
   static const int AUTOREV_TIMER = 20241209;
   static const int AUTOHIDE_TIMER = 20241107;
+  static const int AI_POLL_TIMER = 20261225;
 
   HWND hwnd() const;
 
@@ -42,6 +43,9 @@ class WeaselPanel {
   void RedrawWindow() { InvalidateRect(m_hWnd, nullptr, true); }
   void _CreateLayout();
   bool _DrawPreedit(const Text& text, bool isPreedit);
+  bool _DrawAiAuxCard(const Text& text);
+  void _SyncAiPollTimer(bool active, bool is_busy);
+  void _CleanupAiSeqMap();
   bool _DrawCandidates();
   bool _ResizeWindow();
   void _Reposition(bool adj = false);
@@ -116,6 +120,18 @@ class WeaselPanel {
   wstring m_current_half_icon;
   wstring m_current_full_icon;
   UICallbackFunc& m_uiCallback;
+  AiActionCallbackFunc& m_aiActionCallback;
+  // Native AI Buffer card buttons & zero-polling wakeup state
+  CRect m_aiBtnRects[5];
+  bool m_hasAiButtons = false;
+  int m_hoverAiBtn = -1;
+  int m_pressedAiBtn = -1;
+  bool m_aiIsBusy = false;
+  UINT_PTR m_aiPollTimer = 0;
+  unsigned m_aiPollTick = 0;
+  HANDLE m_hAiSeqMap = nullptr;
+  const volatile LONG64* m_pAiSeq = nullptr;
+  LONG64 m_lastAiSeq = 0;
   // window handle and per-instance click timer
   HWND m_hWnd;
   HWND m_parent = nullptr;
