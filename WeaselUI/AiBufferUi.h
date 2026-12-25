@@ -209,6 +209,8 @@ inline AiCardMetrics MeasureAiAuxCard(const std::wstring& aux_str,
         out.body_text.c_str(), static_cast<UINT32>(out.body_text.size()),
         bodyFmt.Get(), wrapW, 2000.0f, &layout);
     if (SUCCEEDED(hr) && layout) {
+      layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+      layout->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
       UINT32 off = 0;
       for (const auto& sp : model.body) {
         UINT32 len = static_cast<UINT32>(sp.text.size());

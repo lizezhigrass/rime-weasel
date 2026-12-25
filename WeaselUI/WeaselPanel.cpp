@@ -640,7 +640,7 @@ bool WeaselPanel::_DrawAiAuxCard(const Text& text) {
   CRect contentRc = m_layout->GetContentRect();
   int innerRight = contentRc.right - m_layout->real_margin_x;
   int cardLeft = rcAux.left;
-  int cardRight = (std::max)(static_cast<int>(rcAux.right), innerRight);
+  int cardRight = (innerRight > cardLeft + 120) ? innerRight : static_cast<int>(rcAux.right);
   int cardW = (std::max)(120, cardRight - cardLeft);
 
   std::wstring face = PickAiFontFace(m_style);
@@ -664,9 +664,7 @@ bool WeaselPanel::_DrawAiAuxCard(const Text& text) {
   uint32_t cYellow = dark ? AiRgba(250, 198, 92) : AiRgba(196, 126, 0);
   uint32_t cRedText = dark ? AiRgba(255, 130, 130) : AiRgba(196, 36, 48);
   uint32_t cTextNormal =
-      COLORNOTTRANSPARENT(m_style.text_color)
-          ? m_style.text_color
-          : (dark ? AiRgba(236, 240, 246) : AiRgba(30, 34, 42));
+      dark ? AiRgba(236, 240, 246) : AiRgba(28, 34, 44);
   uint32_t cAccent =
       COLORNOTTRANSPARENT(m_style.hilited_candidate_back_color)
           ? m_style.hilited_candidate_back_color
@@ -690,6 +688,7 @@ bool WeaselPanel::_DrawAiAuxCard(const Text& text) {
             met.header_text.c_str(), static_cast<UINT32>(met.header_text.size()),
             hdrFmt.Get(), hdrMaxW, static_cast<float>(met.row1_h + 8), &hdrLayout)) &&
         hdrLayout) {
+      hdrLayout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
       std::vector<ComPtr<ID2D1SolidColorBrush>> hdrBrushes;
       UINT32 off = 0;
       for (const auto& sp : model.header) {
@@ -804,6 +803,8 @@ bool WeaselPanel::_DrawAiAuxCard(const Text& text) {
             met.body_text.c_str(), static_cast<UINT32>(met.body_text.size()),
             bodyFmt.Get(), wrapW, 2000.0f, &bodyLayout)) &&
         bodyLayout) {
+      bodyLayout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+      bodyLayout->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
       struct PillRange {
         UINT32 start;
         UINT32 len;
@@ -915,6 +916,7 @@ bool WeaselPanel::_DrawAiAuxCard(const Text& text) {
             preFmt.Get(), static_cast<float>(cardW),
             static_cast<float>(met.row3_h + 8), &preLayout)) &&
         preLayout) {
+      preLayout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
       uint32_t cPre = dark ? AiRgba(122, 188, 255) : cAccent;
       m_pD2D->SetBrushColor(cPre);
       m_pD2D->dc->DrawTextLayout(
