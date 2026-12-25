@@ -1,4 +1,4 @@
-﻿# 一键还原原版小狼毫（WeaselServer.exe + weaselx64.dll + weasel.dll），需管理员 PowerShell 运行
+﻿# 一键还原原版小狼毫（Program Files + System32/SysWOW64 weasel.dll），需管理员 PowerShell 运行
 param(
     [string]$WeaselDir = ""
 )
@@ -26,28 +26,38 @@ if (-not $WeaselDir) {
     }
 }
 
+$sys64Dir = if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
+    Join-Path $env:WINDIR "Sysnative"
+} else {
+    Join-Path $env:WINDIR "System32"
+}
+$sys32Dir = Join-Path $env:WINDIR "SysWOW64"
+
 $stopBat = Join-Path $WeaselDir "stop_service.bat"
 if (Test-Path $stopBat) { & $stopBat | Out-Null }
 Start-Sleep -Milliseconds 600
 Get-Process WeaselServer -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 Start-Sleep -Milliseconds 300
 
-foreach ($fname in @("WeaselServer.exe", "weaselx64.dll", "weasel.dll")) {
-    $dst = Join-Path $WeaselDir $fname
-    $bak = "$dst.bak"
-    if (Test-Path $bak) {
-        try {
-            Copy-Item $bak $dst -Force -ErrorAction Stop
-            Write-Host "  [已还原] $fname" -ForegroundColor Green
-        } catch {
-            $oldMoved = "$dst.old.$(Get-Date -Format 'yyyyMMddHHmmss')"
-            Move-Item $dst $oldMoved -Force
-            Copy-Item $bak $dst -Force
-            [Win32FileOpsRb]::MoveFileEx($oldMoved, $null, [Win32FileOpsRb]::MOVEFILE_DELAY_UNTIL_REBOOT) | Out-Null
-            Write-Host "  [已热还原] $fname（旧副本将在重启后清理）" -ForegroundColor Yellow
-        }
+function Restore-FileSafe([string]$Bak, [string]$Dst) {
+    if (-not (Test-Path $Bak)) { return }
+    try {
+        Copy-Item $Bak $Dst -Force -ErrorAction Stop
+        Write-Host "  [已还原] $Dst" -ForegroundColor Green
+    } catch {
+        $oldMoved = "$Dst.old.$(Get-Date -Format 'yyyyMMddHHmmss')"
+        Move-Item $Dst $oldMoved -Force
+        Copy-Item $Bak $Dst -Force
+        [Win32FileOpsRb]::MoveFileEx($oldMoved, $null, [Win32FileOpsRb]::MOVEFILE_DELAY_UNTIL_REBOOT) | Out-Null
+        Write-Host "  [已热还原] $Dst（旧副本将在重启后清理）" -ForegroundColor Yellow
     }
 }
+
+Restore-FileSafe (Join-Path $WeaselDir "WeaselServer.exe.bak") (Join-Path $WeaselDir "WeaselServer.exe")
+Restore-FileSafe (Join-Path $WeaselDir "weaselx64.dll.bak")    (Join-Path $WeaselDir "weaselx64.dll")
+Restore-FileSafe (Join-Path $WeaselDir "weasel.dll.bak")       (Join-Path $WeaselDir "weasel.dll")
+Restore-FileSafe (Join-Path $WeaselDir "weaselx64.dll.bak")    (Join-Path $sys64Dir "weasel.dll")
+Restore-FileSafe (Join-Path $WeaselDir "weasel.dll.bak")       (Join-Path $sys32Dir "weasel.dll")
 
 foreach ($extra in @("ai_buffer_ffi.dll", "ai_buffer_settings.exe")) {
     $p = Join-Path $WeaselDir $extra
@@ -56,4 +66,4 @@ foreach ($extra in @("ai_buffer_ffi.dll", "ai_buffer_settings.exe")) {
 
 $dstExe = Join-Path $WeaselDir "WeaselServer.exe"
 Start-Process "explorer.exe" -ArgumentList "`"$dstExe`""
-Write-Host "[已还原] $WeaselDir 原版小狼毫已恢复并启动。" -ForegroundColor Green
+Write-Host "[已还原] $WeaselDir 与 System32/SysWOW64 原版小狼毫已恢复并启动。" -ForegroundColor Green

@@ -47,7 +47,7 @@ enum WEASEL_IPC_COMMAND {
 #define WEASEL_AI_KEY_BTN_COMMIT   0xFE04
 #define WEASEL_AI_KEY_BTN_CLEAR    0xFE05
 #define WEASEL_AI_KEY_BTN_SETTINGS 0xFE06
-#define WEASEL_AI_AUX_MAGIC        L"\x01AIBUF\x01"
+#define WEASEL_AI_AUX_MAGIC        L"\x01" L"AIBUF\x01"
 #define WEASEL_AI_AUX_SEP          L'\x02'
 
 namespace weasel {
