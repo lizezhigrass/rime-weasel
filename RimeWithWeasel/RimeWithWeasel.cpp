@@ -249,6 +249,7 @@ struct NativeAiBridge {
 static NativeAiBridge g_ai;
 static bool g_ai_bypass_commit_once = false;
 static bool g_ai_force_auto_check_once = false;
+static bool g_ai_force_deep_check_once = false;
 
 const char* _MapNumpadKey(UINT kc) {
   switch (kc) {
@@ -579,6 +580,7 @@ BOOL RimeWithWeaselHandler::ProcessKeyEvent(KeyEvent keyEvent,
   g_ai.Drain();
   g_ai_bypass_commit_once = false;
   g_ai_force_auto_check_once = false;
+  g_ai_force_deep_check_once = false;
 
   // Synthetic internal AI actions sent from WeaselTSF / WeaselPanel
   if (keyEvent.keycode >= WEASEL_AI_KEY_POLL &&
@@ -650,6 +652,7 @@ BOOL RimeWithWeaselHandler::ProcessKeyEvent(KeyEvent keyEvent,
           else if (kc == 'a' || kc == 'A') op = "ai_accept_all";
           else if (kc == 'p' || kc == 'P') op = "ai_toggle_polish";
           else if (kc == 'r' || kc == 'R') op = "polish";
+          else if (kc == 'g' || kc == 'G') op = "deep_check";
           else if (kc == ibus::Left) op = "ai_prev";
           else if (kc == ibus::Right) op = "ai_next";
         }
@@ -697,6 +700,13 @@ BOOL RimeWithWeaselHandler::ProcessKeyEvent(KeyEvent keyEvent,
       } else if (ctrl && !shift && !alt &&
                  (kc == ibus::Return || kc == ibus::KP_Enter)) {
         g_ai_force_auto_check_once = true;
+        rime_api->commit_composition(session_id);
+        _Respond(ipc_id, eat);
+        _UpdateUI(ipc_id);
+        m_active_session = ipc_id;
+        return TRUE;
+      } else if (alt && !ctrl && !shift && (kc == 'g' || kc == 'G')) {
+        g_ai_force_deep_check_once = true;
         rime_api->commit_composition(session_id);
         _Respond(ipc_id, eat);
         _UpdateUI(ipc_id);
@@ -1195,7 +1205,11 @@ bool RimeWithWeaselHandler::_Respond(WeaselSessionId ipc_id, EatLine eat) {
   if (rime_api->get_commit(session_id, &commit)) {
     if (ai_active && !g_ai_bypass_commit_once &&
         !_ShouldSkipBufferCommit(commit.text)) {
-      g_ai.Append(commit.text, g_ai_force_auto_check_once);
+      g_ai.Append(commit.text,
+                  g_ai_force_auto_check_once && !g_ai_force_deep_check_once);
+      if (g_ai_force_deep_check_once) {
+        g_ai.Op("deep_check");
+      }
     } else {
       actions.push_back("commit");
       std::wstring commit_text_w = escape_string(u8tow(commit.text));
@@ -1206,6 +1220,7 @@ bool RimeWithWeaselHandler::_Respond(WeaselSessionId ipc_id, EatLine eat) {
   }
   g_ai_bypass_commit_once = false;
   g_ai_force_auto_check_once = false;
+  g_ai_force_deep_check_once = false;
 
   if (!emitted_commit) {
     std::string ai_commit = g_ai.TakeCommit();

@@ -47,6 +47,9 @@ const ID_TH_LIGHT: usize = 103;
 const ID_CB_CHK_MODEL: usize = 110;
 const ID_CB_CHK_EFFORT: usize = 111;
 const ID_BTN_TEST_CHK: usize = 112;
+const ID_CB_DEEP_MODEL: usize = 116;
+const ID_CB_DEEP_EFFORT: usize = 117;
+const ID_BTN_TEST_DEEP: usize = 118;
 const ID_CB_POL_MODEL: usize = 113;
 const ID_CB_POL_EFFORT: usize = 114;
 const ID_BTN_TEST_POL: usize = 115;
@@ -119,6 +122,8 @@ struct SettingsState {
     c_th_light: HWND,
     c_cb_chk_model: HWND,
     c_cb_chk_effort: HWND,
+    c_cb_deep_model: HWND,
+    c_cb_deep_effort: HWND,
     c_cb_pol_model: HWND,
     c_cb_pol_effort: HWND,
     c_ed_min_chars: HWND,
@@ -252,7 +257,30 @@ impl SettingsState {
         }
     }
 
+    fn sync_task_model_selections(&mut self) {
+        if self.id_by_disp.is_empty() {
+            return;
+        }
+        let chk_disp = combo_get_text(self.c_cb_chk_model);
+        if let Some((_, id)) = self.id_by_disp.iter().find(|(d, _)| d == &chk_disp) {
+            self.cfg.active_check_model_id = id.clone();
+        }
+        let deep_disp = combo_get_text(self.c_cb_deep_model);
+        if deep_disp == "（跟随润色/查错）" {
+            self.cfg.deep_check_model_id.clear();
+        } else if let Some((_, id)) = self.id_by_disp.iter().find(|(d, _)| d == &deep_disp) {
+            self.cfg.deep_check_model_id = id.clone();
+        }
+        let pol_disp = combo_get_text(self.c_cb_pol_model);
+        if pol_disp == "（跟随自动查错）" {
+            self.cfg.active_polish_model_id.clear();
+        } else if let Some((_, id)) = self.id_by_disp.iter().find(|(d, _)| d == &pol_disp) {
+            self.cfg.active_polish_model_id = id.clone();
+        }
+    }
+
     fn refresh_model_lists(&mut self) {
+        self.sync_task_model_selections();
         unsafe {
             SendMessageW(self.c_lb_models, LB_RESETCONTENT, 0, 0);
         }
@@ -279,16 +307,29 @@ impl SettingsState {
             .unwrap_or_else(|| disp_list.first().cloned().unwrap_or_default());
         combo_populate(self.c_cb_chk_model, &disp_list, &chk_disp);
 
-        let mut pol_list = vec!["（跟随查错模型）".to_string()];
+        let mut deep_list = vec!["（跟随润色/查错）".to_string()];
+        deep_list.extend(disp_list.iter().cloned());
+        let deep_disp = if self.cfg.deep_check_model_id.is_empty() {
+            "（跟随润色/查错）".to_string()
+        } else {
+            self.id_by_disp
+                .iter()
+                .find(|(_, id)| id == &self.cfg.deep_check_model_id)
+                .map(|(d, _)| d.clone())
+                .unwrap_or_else(|| "（跟随润色/查错）".to_string())
+        };
+        combo_populate(self.c_cb_deep_model, &deep_list, &deep_disp);
+
+        let mut pol_list = vec!["（跟随自动查错）".to_string()];
         pol_list.extend(disp_list.iter().cloned());
         let pol_disp = if self.cfg.active_polish_model_id.is_empty() {
-            "（跟随查错模型）".to_string()
+            "（跟随自动查错）".to_string()
         } else {
             self.id_by_disp
                 .iter()
                 .find(|(_, id)| id == &self.cfg.active_polish_model_id)
                 .map(|(d, _)| d.clone())
-                .unwrap_or_else(|| "（跟随查错模型）".to_string())
+                .unwrap_or_else(|| "（跟随自动查错）".to_string())
         };
         combo_populate(self.c_cb_pol_model, &pol_list, &pol_disp);
 
@@ -378,8 +419,19 @@ impl SettingsState {
             .map(|(_, id)| id.clone())
             .unwrap_or_else(|| c.models.first().map(|m| m.id.clone()).unwrap_or_default());
 
+        let deep_disp = combo_get_text(self.c_cb_deep_model);
+        c.deep_check_model_id = if deep_disp == "（跟随润色/查错）" || deep_disp.is_empty() {
+            String::new()
+        } else {
+            self.id_by_disp
+                .iter()
+                .find(|(d, _)| d == &deep_disp)
+                .map(|(_, id)| id.clone())
+                .unwrap_or_default()
+        };
+
         let pol_disp = combo_get_text(self.c_cb_pol_model);
-        c.active_polish_model_id = if pol_disp == "（跟随查错模型）" || pol_disp.is_empty() {
+        c.active_polish_model_id = if pol_disp == "（跟随自动查错）" || pol_disp.is_empty() {
             String::new()
         } else {
             self.id_by_disp
@@ -390,6 +442,7 @@ impl SettingsState {
         };
 
         c.check_reasoning_effort = reasoning_code_from_label(&combo_get_text(self.c_cb_chk_effort));
+        c.deep_check_reasoning_effort = reasoning_code_from_label(&combo_get_text(self.c_cb_deep_effort));
         c.polish_reasoning_effort = reasoning_code_from_label(&combo_get_text(self.c_cb_pol_effort));
         c.min_chars_for_ai = get_ctrl_text(self.c_ed_min_chars)
             .trim()
@@ -497,7 +550,7 @@ pub fn open_settings_window(
     let dpi = get_window_dpi(owner_hwnd);
     let sc = |v: i32| -> i32 { (v as f32 * dpi as f32 / 96.0).round() as i32 };
     let win_w = sc(780);
-    let win_h = sc(660);
+    let win_h = sc(696);
     let (ml, mt, mr, mb) = get_monitor_work_area(0, 0);
     let wx = ml + ((mr - ml) - win_w) / 2;
     let wy = mt + ((mb - mt) - win_h) / 2;
@@ -549,94 +602,100 @@ pub fn open_settings_window(
     };
 
     // --- Section 1: Theme + Task Model Selection ---
-    mk("BUTTON", "外观主题与任务模型选择", BS_GROUPBOX as u32, 0, 12, 8, 740, 134, 0, true);
-    mk("STATIC", "外观主题：", 0, 0, 26, 32, 74, 20, 0, false);
-    let c_th_dark = mk("BUTTON", "深色模式", (BS_AUTORADIOBUTTON as u32) | WS_GROUP | WS_TABSTOP, 0, 102, 30, 96, 22, ID_TH_DARK, false);
-    let c_th_black = mk("BUTTON", "纯黑模式 (OLED)", BS_AUTORADIOBUTTON as u32, 0, 204, 30, 135, 22, ID_TH_BLACK, false);
-    let c_th_light = mk("BUTTON", "浅色模式", BS_AUTORADIOBUTTON as u32, 0, 346, 30, 96, 22, ID_TH_LIGHT, false);
+    mk("BUTTON", "外观主题与任务模型选择", BS_GROUPBOX as u32, 0, 12, 8, 740, 170, 0, true);
+    mk("STATIC", "外观主题：", 0, 0, 26, 32, 86, 20, 0, false);
+    let c_th_dark = mk("BUTTON", "深色模式", (BS_AUTORADIOBUTTON as u32) | WS_GROUP | WS_TABSTOP, 0, 114, 30, 96, 22, ID_TH_DARK, false);
+    let c_th_black = mk("BUTTON", "纯黑模式 (OLED)", BS_AUTORADIOBUTTON as u32, 0, 216, 30, 135, 22, ID_TH_BLACK, false);
+    let c_th_light = mk("BUTTON", "浅色模式", BS_AUTORADIOBUTTON as u32, 0, 358, 30, 96, 22, ID_TH_LIGHT, false);
 
-    mk("STATIC", "查错模型：", 0, 0, 26, 66, 74, 20, 0, false);
-    let c_cb_chk_model = mk("COMBOBOX", "", (CBS_DROPDOWNLIST as u32) | WS_VSCROLL | WS_TABSTOP, 0, 102, 62, 265, 220, ID_CB_CHK_MODEL, false);
+    mk("STATIC", "自动查错：", 0, 0, 26, 66, 86, 20, 0, false);
+    let c_cb_chk_model = mk("COMBOBOX", "", (CBS_DROPDOWNLIST as u32) | WS_VSCROLL | WS_TABSTOP, 0, 114, 62, 254, 220, ID_CB_CHK_MODEL, false);
     mk("STATIC", "思考深度：", 0, 0, 378, 66, 72, 20, 0, false);
     let c_cb_chk_effort = mk("COMBOBOX", "", (CBS_DROPDOWNLIST as u32) | WS_VSCROLL | WS_TABSTOP, 0, 452, 62, 210, 220, ID_CB_CHK_EFFORT, false);
     mk("BUTTON", "测试", (BS_PUSHBUTTON as u32) | WS_TABSTOP, 0, 672, 61, 66, 25, ID_BTN_TEST_CHK, false);
 
-    mk("STATIC", "润色模型：", 0, 0, 26, 102, 74, 20, 0, false);
-    let c_cb_pol_model = mk("COMBOBOX", "", (CBS_DROPDOWNLIST as u32) | WS_VSCROLL | WS_TABSTOP, 0, 102, 98, 265, 220, ID_CB_POL_MODEL, false);
+    mk("STATIC", "精校(Alt+G)：", 0, 0, 26, 102, 86, 20, 0, false);
+    let c_cb_deep_model = mk("COMBOBOX", "", (CBS_DROPDOWNLIST as u32) | WS_VSCROLL | WS_TABSTOP, 0, 114, 98, 254, 220, ID_CB_DEEP_MODEL, false);
     mk("STATIC", "思考深度：", 0, 0, 378, 102, 72, 20, 0, false);
-    let c_cb_pol_effort = mk("COMBOBOX", "", (CBS_DROPDOWNLIST as u32) | WS_VSCROLL | WS_TABSTOP, 0, 452, 98, 210, 220, ID_CB_POL_EFFORT, false);
-    mk("BUTTON", "测试", (BS_PUSHBUTTON as u32) | WS_TABSTOP, 0, 672, 97, 66, 25, ID_BTN_TEST_POL, false);
+    let c_cb_deep_effort = mk("COMBOBOX", "", (CBS_DROPDOWNLIST as u32) | WS_VSCROLL | WS_TABSTOP, 0, 452, 98, 210, 220, ID_CB_DEEP_EFFORT, false);
+    mk("BUTTON", "测试", (BS_PUSHBUTTON as u32) | WS_TABSTOP, 0, 672, 97, 66, 25, ID_BTN_TEST_DEEP, false);
+
+    mk("STATIC", "润色(Alt+R)：", 0, 0, 26, 138, 86, 20, 0, false);
+    let c_cb_pol_model = mk("COMBOBOX", "", (CBS_DROPDOWNLIST as u32) | WS_VSCROLL | WS_TABSTOP, 0, 114, 134, 254, 220, ID_CB_POL_MODEL, false);
+    mk("STATIC", "思考深度：", 0, 0, 378, 138, 72, 20, 0, false);
+    let c_cb_pol_effort = mk("COMBOBOX", "", (CBS_DROPDOWNLIST as u32) | WS_VSCROLL | WS_TABSTOP, 0, 452, 134, 210, 220, ID_CB_POL_EFFORT, false);
+    mk("BUTTON", "测试", (BS_PUSHBUTTON as u32) | WS_TABSTOP, 0, 672, 133, 66, 25, ID_BTN_TEST_POL, false);
 
     // --- Section 2: Model Library Manager ---
-    mk("BUTTON", "模型库管理（单独配置模型参数）", BS_GROUPBOX as u32, 0, 12, 150, 740, 252, 0, true);
-    let c_lb_models = mk("LISTBOX", "", (LBS_NOTIFY as u32) | WS_BORDER | WS_VSCROLL | WS_TABSTOP, 0, 24, 174, 195, 184, ID_LB_MODELS, false);
-    mk("BUTTON", "+ 新增", (BS_PUSHBUTTON as u32) | WS_TABSTOP, 0, 24, 364, 62, 26, ID_BTN_ADD_M, true);
-    mk("BUTTON", "复制", (BS_PUSHBUTTON as u32) | WS_TABSTOP, 0, 90, 364, 62, 26, ID_BTN_DUP_M, false);
-    mk("BUTTON", "删除", (BS_PUSHBUTTON as u32) | WS_TABSTOP, 0, 156, 364, 62, 26, ID_BTN_DEL_M, false);
+    mk("BUTTON", "模型库管理（单独配置模型参数）", BS_GROUPBOX as u32, 0, 12, 186, 740, 252, 0, true);
+    let c_lb_models = mk("LISTBOX", "", (LBS_NOTIFY as u32) | WS_BORDER | WS_VSCROLL | WS_TABSTOP, 0, 24, 210, 195, 184, ID_LB_MODELS, false);
+    mk("BUTTON", "+ 新增", (BS_PUSHBUTTON as u32) | WS_TABSTOP, 0, 24, 400, 62, 26, ID_BTN_ADD_M, true);
+    mk("BUTTON", "复制", (BS_PUSHBUTTON as u32) | WS_TABSTOP, 0, 90, 400, 62, 26, ID_BTN_DUP_M, false);
+    mk("BUTTON", "删除", (BS_PUSHBUTTON as u32) | WS_TABSTOP, 0, 156, 400, 62, 26, ID_BTN_DEL_M, false);
 
     // Presets row
-    mk("STATIC", "预设：", 0, 0, 232, 176, 42, 20, 0, false);
+    mk("STATIC", "预设：", 0, 0, 232, 212, 42, 20, 0, false);
     let preset_w = [76, 124, 66, 102, 82];
     let mut px = 276;
     for (i, &(label, _, _)) in PRESETS.iter().enumerate() {
         let pw = preset_w[i];
-        mk("BUTTON", label, (BS_PUSHBUTTON as u32) | WS_TABSTOP, 0, px, 172, pw, 23, ID_PRESET_BASE + i, false);
+        mk("BUTTON", label, (BS_PUSHBUTTON as u32) | WS_TABSTOP, 0, px, 208, pw, 23, ID_PRESET_BASE + i, false);
         px += pw + 4;
     }
 
-    mk("STATIC", "显示名称：", 0, 0, 232, 206, 78, 20, 0, false);
-    let c_ed_m_name = mk("EDIT", "", WS_BORDER | (ES_AUTOHSCROLL as u32) | WS_TABSTOP, 0, 314, 203, 424, 22, ID_ED_M_NAME, false);
+    mk("STATIC", "显示名称：", 0, 0, 232, 242, 78, 20, 0, false);
+    let c_ed_m_name = mk("EDIT", "", WS_BORDER | (ES_AUTOHSCROLL as u32) | WS_TABSTOP, 0, 314, 239, 424, 22, ID_ED_M_NAME, false);
 
-    mk("STATIC", "Base URL：", 0, 0, 232, 234, 78, 20, 0, false);
-    let c_ed_m_base = mk("EDIT", "", WS_BORDER | (ES_AUTOHSCROLL as u32) | WS_TABSTOP, 0, 314, 231, 424, 22, ID_ED_M_BASE, false);
+    mk("STATIC", "Base URL：", 0, 0, 232, 270, 78, 20, 0, false);
+    let c_ed_m_base = mk("EDIT", "", WS_BORDER | (ES_AUTOHSCROLL as u32) | WS_TABSTOP, 0, 314, 267, 424, 22, ID_ED_M_BASE, false);
 
-    mk("STATIC", "Model 名称：", 0, 0, 232, 262, 78, 20, 0, false);
-    let c_ed_m_model = mk("EDIT", "", WS_BORDER | (ES_AUTOHSCROLL as u32) | WS_TABSTOP, 0, 314, 259, 424, 22, ID_ED_M_MODEL, false);
+    mk("STATIC", "Model 名称：", 0, 0, 232, 298, 78, 20, 0, false);
+    let c_ed_m_model = mk("EDIT", "", WS_BORDER | (ES_AUTOHSCROLL as u32) | WS_TABSTOP, 0, 314, 295, 424, 22, ID_ED_M_MODEL, false);
 
-    mk("STATIC", "API Key：", 0, 0, 232, 290, 78, 20, 0, false);
-    let c_ed_m_key = mk("EDIT", "", WS_BORDER | (ES_AUTOHSCROLL as u32) | (ES_PASSWORD as u32) | WS_TABSTOP, 0, 314, 287, 362, 22, ID_ED_M_KEY, false);
-    let c_chk_m_showkey = mk("BUTTON", "显示", (BS_AUTOCHECKBOX as u32) | WS_TABSTOP, 0, 682, 287, 56, 22, ID_CHK_M_SHOWKEY, false);
+    mk("STATIC", "API Key：", 0, 0, 232, 326, 78, 20, 0, false);
+    let c_ed_m_key = mk("EDIT", "", WS_BORDER | (ES_AUTOHSCROLL as u32) | (ES_PASSWORD as u32) | WS_TABSTOP, 0, 314, 323, 362, 22, ID_ED_M_KEY, false);
+    let c_chk_m_showkey = mk("BUTTON", "显示", (BS_AUTOCHECKBOX as u32) | WS_TABSTOP, 0, 682, 323, 56, 22, ID_CHK_M_SHOWKEY, false);
 
-    mk("STATIC", "环境变量：", 0, 0, 232, 318, 78, 20, 0, false);
-    let c_ed_m_env = mk("EDIT", "", WS_BORDER | (ES_AUTOHSCROLL as u32) | WS_TABSTOP, 0, 314, 315, 190, 22, ID_ED_M_ENV, false);
-    mk("STATIC", "默认思考：", 0, 0, 514, 318, 66, 20, 0, false);
-    let c_cb_m_effort = mk("COMBOBOX", "", (CBS_DROPDOWNLIST as u32) | WS_VSCROLL | WS_TABSTOP, 0, 582, 314, 156, 200, ID_CB_M_EFFORT, false);
+    mk("STATIC", "环境变量：", 0, 0, 232, 354, 78, 20, 0, false);
+    let c_ed_m_env = mk("EDIT", "", WS_BORDER | (ES_AUTOHSCROLL as u32) | WS_TABSTOP, 0, 314, 351, 190, 22, ID_ED_M_ENV, false);
+    mk("STATIC", "默认思考：", 0, 0, 514, 354, 66, 20, 0, false);
+    let c_cb_m_effort = mk("COMBOBOX", "", (CBS_DROPDOWNLIST as u32) | WS_VSCROLL | WS_TABSTOP, 0, 582, 350, 156, 200, ID_CB_M_EFFORT, false);
 
-    mk("STATIC", "超时(秒)：", 0, 0, 232, 346, 78, 20, 0, false);
-    let c_ed_m_timeout = mk("EDIT", "", WS_BORDER | (ES_AUTOHSCROLL as u32) | WS_TABSTOP, 0, 314, 343, 72, 22, ID_ED_M_TIMEOUT, false);
-    mk("STATIC", "温度(0~1)：", 0, 0, 400, 346, 76, 20, 0, false);
-    let c_ed_m_temp = mk("EDIT", "", WS_BORDER | (ES_AUTOHSCROLL as u32) | WS_TABSTOP, 0, 478, 343, 72, 22, ID_ED_M_TEMP, false);
+    mk("STATIC", "超时(秒)：", 0, 0, 232, 382, 78, 20, 0, false);
+    let c_ed_m_timeout = mk("EDIT", "", WS_BORDER | (ES_AUTOHSCROLL as u32) | WS_TABSTOP, 0, 314, 379, 72, 22, ID_ED_M_TIMEOUT, false);
+    mk("STATIC", "温度(0~1)：", 0, 0, 400, 382, 76, 20, 0, false);
+    let c_ed_m_temp = mk("EDIT", "", WS_BORDER | (ES_AUTOHSCROLL as u32) | WS_TABSTOP, 0, 478, 379, 72, 22, ID_ED_M_TEMP, false);
 
-    mk("BUTTON", "测试此模型", (BS_PUSHBUTTON as u32) | WS_TABSTOP, 0, 524, 368, 96, 26, ID_BTN_TEST_M, false);
-    mk("BUTTON", "应用到当前模型", (BS_PUSHBUTTON as u32) | WS_TABSTOP, 0, 626, 368, 112, 26, ID_BTN_APPLY_M, true);
+    mk("BUTTON", "测试此模型", (BS_PUSHBUTTON as u32) | WS_TABSTOP, 0, 524, 404, 96, 26, ID_BTN_TEST_M, false);
+    mk("BUTTON", "应用到当前模型", (BS_PUSHBUTTON as u32) | WS_TABSTOP, 0, 626, 404, 112, 26, ID_BTN_APPLY_M, true);
 
     // --- Section 3: Behavior & Commit ---
-    mk("BUTTON", "行为与提交设置", BS_GROUPBOX as u32, 0, 12, 410, 740, 152, 0, true);
-    mk("STATIC", "最小字数：", 0, 0, 26, 434, 72, 20, 0, false);
-    let c_ed_min_chars = mk("EDIT", "", WS_BORDER | (ES_AUTOHSCROLL as u32) | WS_TABSTOP, 0, 100, 431, 56, 22, ID_ED_MIN_CHARS, false);
-    mk("STATIC", "触发查错标点：", 0, 0, 174, 434, 96, 20, 0, false);
-    let c_ed_puncts = mk("EDIT", "", WS_BORDER | (ES_AUTOHSCROLL as u32) | WS_TABSTOP, 0, 272, 431, 160, 22, ID_ED_PUNCTS, false);
-    mk("STATIC", "排除进程：", 0, 0, 446, 434, 68, 20, 0, false);
-    let c_ed_excl = mk("EDIT", "", WS_BORDER | (ES_AUTOHSCROLL as u32) | WS_TABSTOP, 0, 516, 431, 222, 22, ID_ED_EXCL, false);
+    mk("BUTTON", "行为与提交设置", BS_GROUPBOX as u32, 0, 12, 446, 740, 152, 0, true);
+    mk("STATIC", "最小字数：", 0, 0, 26, 470, 72, 20, 0, false);
+    let c_ed_min_chars = mk("EDIT", "", WS_BORDER | (ES_AUTOHSCROLL as u32) | WS_TABSTOP, 0, 100, 467, 56, 22, ID_ED_MIN_CHARS, false);
+    mk("STATIC", "触发查错标点：", 0, 0, 174, 470, 96, 20, 0, false);
+    let c_ed_puncts = mk("EDIT", "", WS_BORDER | (ES_AUTOHSCROLL as u32) | WS_TABSTOP, 0, 272, 467, 160, 22, ID_ED_PUNCTS, false);
+    mk("STATIC", "排除进程：", 0, 0, 446, 470, 68, 20, 0, false);
+    let c_ed_excl = mk("EDIT", "", WS_BORDER | (ES_AUTOHSCROLL as u32) | WS_TABSTOP, 0, 516, 467, 222, 22, ID_ED_EXCL, false);
 
-    let c_chk_follow = mk("BUTTON", "跟随输入光标", (BS_AUTOCHECKBOX as u32) | WS_TABSTOP, 0, 26, 466, 130, 22, ID_CHK_FOLLOW, false);
-    let c_chk_auto_sent = mk("BUTTON", "句末标点自动查错", (BS_AUTOCHECKBOX as u32) | WS_TABSTOP, 0, 168, 466, 150, 22, ID_CHK_AUTO_SENT, false);
-    let c_chk_auto_commit = mk("BUTTON", "无错误时自动提交", (BS_AUTOCHECKBOX as u32) | WS_TABSTOP, 0, 330, 466, 150, 22, ID_CHK_AUTO_COMMIT, false);
-    let c_chk_mock = mk("BUTTON", "无 Key 启用演示 Mock", (BS_AUTOCHECKBOX as u32) | WS_TABSTOP, 0, 492, 466, 180, 22, ID_CHK_MOCK, false);
+    let c_chk_follow = mk("BUTTON", "跟随输入光标", (BS_AUTOCHECKBOX as u32) | WS_TABSTOP, 0, 26, 502, 130, 22, ID_CHK_FOLLOW, false);
+    let c_chk_auto_sent = mk("BUTTON", "句末标点自动查错", (BS_AUTOCHECKBOX as u32) | WS_TABSTOP, 0, 168, 502, 150, 22, ID_CHK_AUTO_SENT, false);
+    let c_chk_auto_commit = mk("BUTTON", "无错误时自动提交", (BS_AUTOCHECKBOX as u32) | WS_TABSTOP, 0, 330, 502, 150, 22, ID_CHK_AUTO_COMMIT, false);
+    let c_chk_mock = mk("BUTTON", "无 Key 启用演示 Mock", (BS_AUTOCHECKBOX as u32) | WS_TABSTOP, 0, 492, 502, 180, 22, ID_CHK_MOCK, false);
 
-    mk("STATIC", "提交方式：", 0, 0, 26, 498, 72, 20, 0, false);
-    let c_rd_cm_clip = mk("BUTTON", "剪贴板粘贴（推荐，自动还原）", (BS_AUTORADIOBUTTON as u32) | WS_GROUP | WS_TABSTOP, 0, 102, 496, 230, 22, ID_RD_CM_CLIP, false);
-    let c_rd_cm_uni = mk("BUTTON", "Unicode 逐字输入（不碰剪贴板）", BS_AUTORADIOBUTTON as u32, 0, 344, 496, 240, 22, ID_RD_CM_UNI, false);
+    mk("STATIC", "提交方式：", 0, 0, 26, 534, 72, 20, 0, false);
+    let c_rd_cm_clip = mk("BUTTON", "剪贴板粘贴（推荐，自动还原）", (BS_AUTORADIOBUTTON as u32) | WS_GROUP | WS_TABSTOP, 0, 102, 532, 230, 22, ID_RD_CM_CLIP, false);
+    let c_rd_cm_uni = mk("BUTTON", "Unicode 逐字输入（不碰剪贴板）", BS_AUTORADIOBUTTON as u32, 0, 344, 532, 240, 22, ID_RD_CM_UNI, false);
 
-    mk("STATIC", "非输入态回车：", 0, 0, 26, 528, 96, 20, 0, false);
-    let c_rd_ent_chk = mk("BUTTON", "先 AI 查错，无误后上屏", (BS_AUTORADIOBUTTON as u32) | WS_GROUP | WS_TABSTOP, 0, 126, 526, 200, 22, ID_RD_ENT_CHK, false);
-    let c_rd_ent_commit = mk("BUTTON", "直接将缓冲内容上屏", BS_AUTORADIOBUTTON as u32, 0, 344, 526, 190, 22, ID_RD_ENT_COMMIT, false);
+    mk("STATIC", "非输入态回车：", 0, 0, 26, 564, 96, 20, 0, false);
+    let c_rd_ent_chk = mk("BUTTON", "先 AI 查错，无误后上屏", (BS_AUTORADIOBUTTON as u32) | WS_GROUP | WS_TABSTOP, 0, 126, 562, 200, 22, ID_RD_ENT_CHK, false);
+    let c_rd_ent_commit = mk("BUTTON", "直接将缓冲内容上屏", BS_AUTORADIOBUTTON as u32, 0, 344, 562, 190, 22, ID_RD_ENT_COMMIT, false);
 
     // --- Footer ---
-    let c_lbl_status = mk("STATIC", "就绪（提示：查错建议选低延迟模型 + 思考深度 none）", 0, 0, 14, 570, 738, 20, ID_LBL_STATUS, false);
-    mk("BUTTON", "打开 JSON", (BS_PUSHBUTTON as u32) | WS_TABSTOP, 0, 14, 594, 96, 28, ID_BTN_OPEN_JSON, false);
-    mk("BUTTON", "取消", (BS_PUSHBUTTON as u32) | WS_TABSTOP, 0, 546, 594, 88, 28, ID_BTN_CANCEL, false);
-    mk("BUTTON", "保存生效", (BS_PUSHBUTTON as u32) | WS_TABSTOP, 0, 642, 594, 110, 28, ID_BTN_SAVE, true);
+    let c_lbl_status = mk("STATIC", "就绪（自动查错：句末/空格；深度精校：Alt+G；润色：Alt+R）", 0, 0, 14, 606, 738, 20, ID_LBL_STATUS, false);
+    mk("BUTTON", "打开 JSON", (BS_PUSHBUTTON as u32) | WS_TABSTOP, 0, 14, 630, 96, 28, ID_BTN_OPEN_JSON, false);
+    mk("BUTTON", "取消", (BS_PUSHBUTTON as u32) | WS_TABSTOP, 0, 546, 630, 88, 28, ID_BTN_CANCEL, false);
+    mk("BUTTON", "保存生效", (BS_PUSHBUTTON as u32) | WS_TABSTOP, 0, 642, 630, 110, 28, ID_BTN_SAVE, true);
 
     let mut st = Box::new(SettingsState {
         hwnd,
@@ -656,6 +715,8 @@ pub fn open_settings_window(
         c_th_light,
         c_cb_chk_model,
         c_cb_chk_effort,
+        c_cb_deep_model,
+        c_cb_deep_effort,
         c_cb_pol_model,
         c_cb_pol_effort,
         c_ed_min_chars,
@@ -689,6 +750,7 @@ pub fn open_settings_window(
 
     let ef_items: Vec<String> = REASONING_OPTIONS.iter().map(|(_, v)| (*v).to_string()).collect();
     combo_populate(st.c_cb_chk_effort, &ef_items, reasoning_label(&st.cfg.check_reasoning_effort));
+    combo_populate(st.c_cb_deep_effort, &ef_items, reasoning_label(&st.cfg.deep_check_reasoning_effort));
     combo_populate(st.c_cb_pol_effort, &ef_items, reasoning_label(&st.cfg.polish_reasoning_effort));
 
     set_ctrl_text(st.c_ed_min_chars, &st.cfg.min_chars_for_ai.to_string());
@@ -828,6 +890,9 @@ unsafe extern "system" fn settings_wnd_proc(
                 }
                 ID_BTN_TEST_CHK if code == BN_CLICKED => {
                     st.run_test("check", None, None);
+                }
+                ID_BTN_TEST_DEEP if code == BN_CLICKED => {
+                    st.run_test("deep_check", None, None);
                 }
                 ID_BTN_TEST_POL if code == BN_CLICKED => {
                     st.run_test("polish", None, None);

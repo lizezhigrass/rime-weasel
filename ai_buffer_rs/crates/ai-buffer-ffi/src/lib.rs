@@ -150,14 +150,16 @@ impl AiBufferHandle {
                 BufferAction::TriggerAi {
                     gen,
                     snapshot,
+                    pinyin,
                     task,
                     is_auto,
                 } => {
                     log_msg(
                         &self.paths.log_path,
                         &format!(
-                            "ai_start task={task} auto={is_auto} chars={}",
-                            snapshot.chars().count()
+                            "ai_start task={task} auto={is_auto} chars={} has_py={}",
+                            snapshot.chars().count(),
+                            !pinyin.is_empty()
                         ),
                     );
                     let client = self.ai_client.clone();
@@ -165,15 +167,17 @@ impl AiBufferHandle {
                     let shared = self.shared.clone();
                     let log_p = self.paths.log_path.clone();
                     thread::spawn(move || {
-                        let res = client.call_ai(&snapshot, &cfg, &task, None, None);
+                        let py_opt = (!pinyin.is_empty()).then_some(pinyin.as_str());
+                        let res = client.call_ai_with_pinyin(&snapshot, py_opt, &cfg, &task, None, None);
                         match &res {
                             Ok(r) => log_msg(
                                 &log_p,
                                 &format!(
-                                    "ai_done task={task} issues={} ms={} mock={}",
+                                    "ai_done task={task} issues={} ms={} mock={} model={}",
                                     r.issues.len(),
                                     r.latency_ms,
-                                    r.used_mock
+                                    r.used_mock,
+                                    r.model_label
                                 ),
                             ),
                             Err(e) => log_msg(&log_p, &format!("ai_err task={task} err={e}")),
@@ -387,6 +391,7 @@ pub unsafe extern "C" fn ai_buf_op(h: *mut AiBufferHandle, op_utf8: *const c_cha
         "buf_tab" => IpcEvent::BufTab,
         "buf_shift_tab" => IpcEvent::BufShiftTab,
         "check" => IpcEvent::Check,
+        "deep_check" => IpcEvent::DeepCheck,
         "polish" => IpcEvent::Polish,
         "ai_accept" => IpcEvent::AiAccept,
         "ai_skip" => IpcEvent::AiSkip,

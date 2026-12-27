@@ -53,6 +53,7 @@ pub enum BufferAction {
     TriggerAi {
         gen: u64,
         snapshot: String,
+        pinyin: String,
         task: String,
         is_auto: bool,
     },
@@ -79,11 +80,15 @@ pub struct BufferState {
     pub checked_prefix_len: usize,
     pub last_checked_text: String,
     pub in_flight_text: String,
+    pub in_flight_task: String,
     pub recheck_pending: bool,
     pub auto_commit_on_clean: bool,
+    pinyin_segments: Vec<(usize, String)>,
+    pinyin_aligned: bool,
 
     pub issues: Vec<Issue>,
     pub issue_idx: usize,
+    pub issue_nav_active: bool,
     pub polished_text: String,
     pub show_polish: bool,
     pub model_label: String,
@@ -107,10 +112,14 @@ impl Default for BufferState {
             checked_prefix_len: 0,
             last_checked_text: String::new(),
             in_flight_text: String::new(),
+            in_flight_task: String::new(),
             recheck_pending: false,
             auto_commit_on_clean: false,
+            pinyin_segments: Vec::new(),
+            pinyin_aligned: true,
             issues: Vec::new(),
             issue_idx: 0,
+            issue_nav_active: false,
             polished_text: String::new(),
             show_polish: false,
             model_label: String::new(),
@@ -177,9 +186,27 @@ impl BufferState {
                 if text.is_empty() {
                     return actions;
                 }
+                let seg_chars = char_len(&text);
+                let prev_preedit = self.live_preedit.trim().to_string();
                 self.live_preedit.clear();
                 self.live_cands.clear();
                 self.buffer_text.push_str(&text);
+                if self.pinyin_aligned {
+                    let has_latin = prev_preedit.chars().any(|c| c.is_ascii_alphabetic());
+                    if has_latin {
+                        let norm_py: String = prev_preedit
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        self.pinyin_segments.push((seg_chars, norm_py));
+                    } else if text.chars().all(|c| !('\u{4e00}'..='\u{9fff}').contains(&c)) {
+                        // Punctuation / digits / ASCII appended directly
+                        self.pinyin_segments.push((seg_chars, text.clone()));
+                    } else {
+                        self.pinyin_aligned = false;
+                        self.pinyin_segments.clear();
+                    }
+                }
                 let puncts = if cfg.sentence_end_chars.is_empty() {
                     "。！？，；!?,;"
                 } else {
@@ -198,6 +225,7 @@ impl BufferState {
             IpcEvent::Backspace => {
                 if !self.buffer_text.is_empty() {
                     self.buffer_text.pop();
+                    self.sync_pinyin_after_trim();
                     self.prune_issues_after_trim();
                     if self.buffer_text.is_empty() && self.live_preedit.is_empty() {
                         actions.push(BufferAction::Hide);
@@ -207,6 +235,7 @@ impl BufferState {
             IpcEvent::BackspaceWord => {
                 if !self.buffer_text.is_empty() {
                     self.trim_trailing_word();
+                    self.sync_pinyin_after_trim();
                     self.prune_issues_after_trim();
                     if self.buffer_text.is_empty() && self.live_preedit.is_empty() {
                         actions.push(BufferAction::Hide);
@@ -233,6 +262,13 @@ impl BufferState {
             IpcEvent::Check => {
                 if !self.buffer_text.is_empty() && !self.ai_busy {
                     if let Some(a) = self.start_ai(cfg, "check", false, false) {
+                        actions.push(a);
+                    }
+                }
+            }
+            IpcEvent::DeepCheck => {
+                if !self.buffer_text.is_empty() {
+                    if let Some(a) = self.start_ai(cfg, "deep_check", false, false) {
                         actions.push(a);
                     }
                 }
@@ -299,6 +335,57 @@ impl BufferState {
         self.start_ai(cfg, "check", true, false)
     }
 
+    pub fn current_pinyin_snapshot(&self) -> String {
+        if !self.pinyin_aligned || self.pinyin_segments.is_empty() {
+            return String::new();
+        }
+        let seg_total: usize = self.pinyin_segments.iter().map(|(n, _)| *n).sum();
+        if seg_total != char_len(&self.buffer_text) {
+            return String::new();
+        }
+        let joined = self
+            .pinyin_segments
+            .iter()
+            .map(|(_, s)| s.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if joined.chars().any(|c| c.is_ascii_alphabetic()) {
+            joined
+        } else {
+            String::new()
+        }
+    }
+
+    fn sync_pinyin_after_trim(&mut self) {
+        if !self.pinyin_aligned {
+            return;
+        }
+        let target_len = char_len(&self.buffer_text);
+        if target_len == 0 {
+            self.pinyin_segments.clear();
+            return;
+        }
+        while let Some(&(n, _)) = self.pinyin_segments.last() {
+            let total: usize = self.pinyin_segments.iter().map(|(k, _)| *k).sum();
+            if total <= target_len {
+                break;
+            }
+            if total - n >= target_len {
+                self.pinyin_segments.pop();
+            } else {
+                // Partial edit inside a pinyin segment -> stop sending potentially misaligned pinyin
+                self.pinyin_aligned = false;
+                self.pinyin_segments.clear();
+                return;
+            }
+        }
+        let total: usize = self.pinyin_segments.iter().map(|(k, _)| *k).sum();
+        if total != target_len {
+            self.pinyin_aligned = false;
+            self.pinyin_segments.clear();
+        }
+    }
+
     pub fn start_ai(
         &mut self,
         cfg: &Config,
@@ -310,8 +397,9 @@ impl BufferState {
         if snapshot.trim().is_empty() {
             return None;
         }
-        // Hard guard: NEVER trigger AI check/polish when text has fewer chars than min_chars_for_ai
-        if !Self::has_enough_chars(cfg, &snapshot) {
+        // Hard guard for automatic/standard check: enforce min_chars_for_ai.
+        // Manual deep_check (Alt+G) is allowed for any non-empty buffer.
+        if (is_auto || task != "deep_check") && !Self::has_enough_chars(cfg, &snapshot) {
             return None;
         }
         if is_auto && task == "check" {
@@ -322,15 +410,18 @@ impl BufferState {
                 return None;
             }
         }
+        let pinyin = self.current_pinyin_snapshot();
         self.ai_gen += 1;
         self.ai_busy = true;
         self.in_flight_text = snapshot.clone();
+        self.in_flight_task = task.to_string();
         self.ai_error.clear();
         self.recheck_pending = false;
         self.auto_commit_on_clean = auto_commit_on_clean;
         Some(BufferAction::TriggerAi {
             gen: self.ai_gen,
             snapshot,
+            pinyin,
             task: task.to_string(),
             is_auto,
         })
@@ -352,6 +443,7 @@ impl BufferState {
         self.auto_commit_on_clean = false;
         self.ai_busy = false;
         self.in_flight_text.clear();
+        self.in_flight_task.clear();
 
         let res = match res {
             Ok(r) => r,
@@ -388,6 +480,7 @@ impl BufferState {
             })
             .collect();
         self.issue_idx = 0;
+        self.issue_nav_active = false;
 
         // If check was triggered by Space and found 0 issues (and user hasn't appended more text),
         // auto-commit immediately!
@@ -424,8 +517,15 @@ impl BufferState {
             return Vec::new();
         }
         if self.has_pend() {
-            self.inline_accept_current();
-            Vec::new()
+            if self.issue_nav_active {
+                // In Tab review mode: keep original per-issue Space = accept current
+                self.inline_accept_current();
+                Vec::new()
+            } else {
+                // Default mode: Space accepts all suggestions and commits immediately
+                self.inline_accept_all();
+                self.commit_raw_now().into_iter().collect()
+            }
         } else if !Self::has_enough_chars(cfg, &self.buffer_text) {
             // Fewer than min_chars_for_ai -> skip AI check and commit directly on Space!
             self.commit_raw_now().into_iter().collect()
@@ -445,10 +545,12 @@ impl BufferState {
         if self.buffer_text.is_empty() {
             return Vec::new();
         }
-        if self.has_pend() {
+        if self.has_pend() && self.issue_nav_active {
+            // In Tab review mode: keep original per-issue Enter = skip current
             self.inline_skip_current();
             Vec::new()
         } else {
+            // Default mode: Enter commits the raw buffer text directly without applying pending suggestions
             self.commit_raw_now().into_iter().collect()
         }
     }
@@ -494,8 +596,11 @@ impl BufferState {
                 .copied()
                 .find(|&i| i > idx)
                 .unwrap_or(rem[0]);
-        } else if self.checked_prefix_len >= char_len(&self.buffer_text) {
-            self.last_checked_text = self.buffer_text.clone();
+        } else {
+            self.issue_nav_active = false;
+            if self.checked_prefix_len >= char_len(&self.buffer_text) {
+                self.last_checked_text = self.buffer_text.clone();
+            }
         }
     }
 
@@ -517,14 +622,22 @@ impl BufferState {
                 .copied()
                 .find(|&i| i > idx)
                 .unwrap_or(rem[0]);
-        } else if self.checked_prefix_len >= char_len(&self.buffer_text) {
-            self.last_checked_text = self.buffer_text.clone();
+        } else {
+            self.issue_nav_active = false;
+            if self.checked_prefix_len >= char_len(&self.buffer_text) {
+                self.last_checked_text = self.buffer_text.clone();
+            }
         }
     }
 
     pub fn inline_prev_issue(&mut self) {
         let pending = self.pending_indices();
         if pending.is_empty() {
+            return;
+        }
+        if !self.issue_nav_active {
+            self.issue_nav_active = true;
+            self.issue_idx = *pending.last().unwrap();
             return;
         }
         if let Some(pos) = pending.iter().position(|&i| i == self.issue_idx) {
@@ -537,6 +650,11 @@ impl BufferState {
     pub fn inline_next_issue(&mut self) {
         let pending = self.pending_indices();
         if pending.is_empty() {
+            return;
+        }
+        if !self.issue_nav_active {
+            self.issue_nav_active = true;
+            self.issue_idx = pending[0];
             return;
         }
         if let Some(pos) = pending.iter().position(|&i| i == self.issue_idx) {
@@ -576,6 +694,7 @@ impl BufferState {
         }
         self.checked_prefix_len = (self.checked_prefix_len as isize + delta_total).max(0) as usize;
         self.issues.retain(|i| i.decision == Decision::Pending);
+        self.issue_nav_active = false;
         if self.checked_prefix_len >= char_len(&self.buffer_text) {
             self.last_checked_text = self.buffer_text.clone();
         }
@@ -592,6 +711,7 @@ impl BufferState {
             if !diff_issues.is_empty() {
                 self.issues = diff_issues;
                 self.issue_idx = 0;
+                self.issue_nav_active = false;
             }
         }
         None
@@ -608,13 +728,17 @@ impl BufferState {
         self.live_preedit.clear();
         self.live_cands.clear();
         self.issues.clear();
+        self.issue_nav_active = false;
         self.ai_has_result = false;
         self.ai_error.clear();
         self.checked_prefix_len = 0;
         self.last_checked_text.clear();
         self.in_flight_text.clear();
+        self.in_flight_task.clear();
         self.recheck_pending = false;
         self.auto_commit_on_clean = false;
+        self.pinyin_segments.clear();
+        self.pinyin_aligned = true;
         self.polished_text.clear();
         self.show_polish = false;
         Some(BufferAction::CommitText(text))
@@ -630,11 +754,15 @@ impl BufferState {
         self.checked_prefix_len = 0;
         self.last_checked_text.clear();
         self.in_flight_text.clear();
+        self.in_flight_task.clear();
+        self.pinyin_segments.clear();
+        self.pinyin_aligned = true;
         self.draft_editing = false;
         self.buffer_text.clear();
         self.live_preedit.clear();
         self.live_cands.clear();
         self.issues.clear();
+        self.issue_nav_active = false;
         self.polished_text.clear();
         self.show_polish = false;
         self.toast_msg = None;
@@ -646,6 +774,8 @@ impl BufferState {
         self.checked_prefix_len = self.checked_prefix_len.min(len);
         if !self.issues.is_empty() {
             self.issue_idx = self.issue_idx.min(self.issues.len() - 1);
+        } else {
+            self.issue_nav_active = false;
         }
     }
 
@@ -709,7 +839,14 @@ impl BufferState {
         let (ai_status_text, ai_status_tone) = if self.draft_editing {
             ("· Rime 直入，Esc 返回".to_string(), StatusTone::Green)
         } else if self.ai_busy {
-            ("· AI 查错中…".to_string(), StatusTone::Yellow)
+            let busy_txt = if self.in_flight_task == "deep_check" {
+                "· 深度精校中…"
+            } else if self.in_flight_task == "polish" {
+                "· AI 润色中…"
+            } else {
+                "· AI 查错中…"
+            };
+            (busy_txt.to_string(), StatusTone::Yellow)
         } else if !self.ai_error.is_empty() {
             let short: String = self.ai_error.chars().take(30).collect();
             (format!("· AI 异常: {short}"), StatusTone::Red)
@@ -725,16 +862,23 @@ impl BufferState {
             if !pending.contains(&self.issue_idx) {
                 self.issue_idx = pending[0];
             }
-            let pos = pending
-                .iter()
-                .position(|&i| i == self.issue_idx)
-                .unwrap_or(0)
-                + 1;
             let tag = if self.show_polish { "润色" } else { "待处理" };
-            (
-                format!("· {tag} {pos}/{}", pending.len()),
-                StatusTone::Yellow,
-            )
+            if self.issue_nav_active {
+                let pos = pending
+                    .iter()
+                    .position(|&i| i == self.issue_idx)
+                    .unwrap_or(0)
+                    + 1;
+                (
+                    format!("· 逐条{tag} {pos}/{}", pending.len()),
+                    StatusTone::Yellow,
+                )
+            } else {
+                (
+                    format!("· {tag} {} 处", pending.len()),
+                    StatusTone::Yellow,
+                )
+            }
         };
 
         let mut spans = Vec::new();
@@ -759,7 +903,7 @@ impl BufferState {
                     }
                     match iss.decision {
                         Decision::Pending => {
-                            let is_cur = idx == self.issue_idx;
+                            let is_cur = self.issue_nav_active && idx == self.issue_idx;
                             if is_cur {
                                 spans.push(StyledSpan {
                                     text: "▸".to_string(),
@@ -895,22 +1039,41 @@ mod tests {
             latency_ms: 10,
             model_label: "mock".into(),
         };
-        st.on_ai_done(&cfg, gen, "我门明天去开回。", "check", Ok(res));
+        st.on_ai_done(&cfg, gen, "我门明天去开回。", "check", Ok(res.clone()));
+        assert!(!st.issue_nav_active);
 
-        // Tab moves focus to issue 1
+        // 1) Default mode (no Tab pressed): Space accepts ALL suggestions and commits immediately
+        let mut st_space = st.clone();
+        let sp_acts = st_space.handle_event(&cfg, IpcEvent::BufSpace);
+        assert_eq!(sp_acts, vec![BufferAction::CommitText("我们明天去开会。".into())]);
+        assert!(st_space.buffer_text.is_empty());
+
+        // 2) Default mode (no Tab pressed): Enter commits RAW original text directly
+        let mut st_enter = st.clone();
+        let ent_acts = st_enter.handle_event(&cfg, IpcEvent::BufEnter);
+        assert_eq!(ent_acts, vec![BufferAction::CommitText("我门明天去开回。".into())]);
+        assert!(st_enter.buffer_text.is_empty());
+
+        // 3) Tab enters per-issue review mode: first Tab focuses issue 0, second Tab moves to issue 1
+        st.handle_event(&cfg, IpcEvent::BufTab);
+        assert!(st.issue_nav_active);
+        assert_eq!(st.issue_idx, 0);
         st.handle_event(&cfg, IpcEvent::BufTab);
         assert_eq!(st.issue_idx, 1);
 
-        // Space accepts issue 1 ("开回" -> "开会") and jumps back to remaining issue 0
-        st.handle_event(&cfg, IpcEvent::BufSpace);
+        // In Tab review mode: Space accepts issue 1 ("开回" -> "开会") and jumps back to remaining issue 0
+        let acts = st.handle_event(&cfg, IpcEvent::BufSpace);
+        assert!(acts.is_empty());
         assert_eq!(st.buffer_text, "我门明天去开会。");
         assert_eq!(st.issue_idx, 0);
 
-        // Enter skips issue 0 (keeps "我门"), now 0 pending
-        st.handle_event(&cfg, IpcEvent::BufEnter);
+        // Enter skips issue 0 (keeps "我门"), now 0 pending and exits review mode
+        let acts = st.handle_event(&cfg, IpcEvent::BufEnter);
+        assert!(acts.is_empty());
         assert!(!st.has_pend());
+        assert!(!st.issue_nav_active);
 
-        // Next Space commits!
+        // Next Space commits the user-reviewed text!
         let acts = st.handle_event(&cfg, IpcEvent::BufSpace);
         assert_eq!(acts, vec![BufferAction::CommitText("我门明天去开会。".into())]);
         assert!(st.buffer_text.is_empty());

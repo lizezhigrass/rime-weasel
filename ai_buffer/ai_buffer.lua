@@ -416,6 +416,9 @@ function M.func(key, env)
         elseif repr == "Alt+r" or repr == "Alt+R" then
             send_event('{"op":"polish"}')
             return wanxiang.RIME_PROCESS_RESULTS.kAccepted
+        elseif repr == "Alt+g" or repr == "Alt+G" then
+            send_event('{"op":"deep_check"}')
+            return wanxiang.RIME_PROCESS_RESULTS.kAccepted
         elseif repr == "Alt+Left" then
             send_event('{"op":"ai_prev"}')
             return wanxiang.RIME_PROCESS_RESULTS.kAccepted

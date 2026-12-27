@@ -105,6 +105,122 @@ pub fn extract_json_object(raw: &str) -> Result<Value, String> {
     Err("AI 返回内容无法解析为 JSON".to_string())
 }
 
+pub fn clean_plain_text_output(raw: &str, original: &str) -> String {
+    let mut s = raw.trim().to_string();
+    if let Some(fence_start) = s.find("```") {
+        let after = &s[fence_start + 3..];
+        let body_start = after.find('\n').map(|i| i + 1).unwrap_or(0);
+        if let Some(fence_end) = after[body_start..].find("```") {
+            s = after[body_start..body_start + fence_end].trim().to_string();
+        }
+    }
+    // Extract inner text if model echoed <text>...</text>
+    if let Some(open) = s.find("<text>") {
+        let after = &s[open + "<text>".len()..];
+        if let Some(close) = after.find("</text>") {
+            let inner = after[..close].trim();
+            if !inner.is_empty() {
+                s = inner.to_string();
+            }
+        } else {
+            let inner = after.trim();
+            if !inner.is_empty() {
+                s = inner.to_string();
+            }
+        }
+    }
+    // If model echoed "拼音：...\n候选：...\n输出：...", keep content after the last "输出："/"更正："
+    for marker in ["输出：", "输出:", "更正：", "更正:", "修正：", "修正:", "结果：", "结果:"] {
+        if let Some(pos) = s.rfind(marker) {
+            let tail = s[pos + marker.len()..].trim();
+            if !tail.is_empty() {
+                s = tail.to_string();
+                break;
+            }
+        }
+    }
+    // Strip wrapping quotes if original wasn't wrapped in them
+    for (open, close) in [('"', '"'), ('“', '”'), ('「', '」'), ('\'', '\'')] {
+        if s.starts_with(open)
+            && s.ends_with(close)
+            && s.chars().count() >= 2
+            && !(original.starts_with(open) && original.ends_with(close))
+        {
+            s = s[open.len_utf8()..s.len() - close.len_utf8()].trim().to_string();
+        }
+    }
+    // Keep single-line result if original has no newlines
+    if !original.contains('\n') && s.contains('\n') {
+        if let Some(first_non_empty) = s.lines().map(str::trim).find(|l| !l.is_empty()) {
+            s = first_non_empty.to_string();
+        }
+    }
+    s
+}
+
+/// Guard against chat/commentary/self-introduction drift when running plain-text proofreading.
+/// Returns true only if `revised` looks like a legitimate typo fix of `original`.
+pub fn is_plausible_check_revision(original: &str, revised: &str, diff_issues: &[Issue]) -> bool {
+    if original == revised {
+        return true;
+    }
+    let orig_len = char_len(original);
+    let rev_len = char_len(revised);
+    if orig_len == 0 || rev_len == 0 {
+        return false;
+    }
+
+    // 1. Length drift guard (typo correction should stay close to original length)
+    let max_grow = (orig_len / 3).max(4);
+    let max_shrink = (orig_len / 3).max(3);
+    if rev_len > orig_len + max_grow || rev_len + max_shrink < orig_len {
+        return false;
+    }
+
+    // 2. Sudden English/Latin commentary guard
+    let orig_latin = original.chars().filter(|c| c.is_ascii_alphabetic()).count();
+    let rev_latin = revised.chars().filter(|c| c.is_ascii_alphabetic()).count();
+    if rev_latin >= orig_latin + 6 {
+        return false;
+    }
+
+    // 3. Chatbot / commentary / self-intro phrase guard
+    const DRIFT_PHRASES: &[&str] = &[
+        "我是通义千问",
+        "我是千问",
+        "AI助手",
+        "AI 助手",
+        "人工智能助手",
+        "有什么我可以帮",
+        "请问有什么",
+        "好的，我已经收到",
+        "grammatically correct",
+        "suggestions for improvement",
+        "As an AI",
+        "The sentence",
+    ];
+    let rev_lower = revised.to_ascii_lowercase();
+    let orig_lower = original.to_ascii_lowercase();
+    for &pat in DRIFT_PHRASES {
+        let pl = pat.to_ascii_lowercase();
+        if rev_lower.contains(&pl) && !orig_lower.contains(&pl) {
+            return false;
+        }
+    }
+
+    // 4. Excessive edit-ratio guard for sentences >= 4 chars (prevent rewriting into a chat reply)
+    if orig_len >= 4 && !diff_issues.is_empty() {
+        let del_chars: usize = diff_issues.iter().map(|i| char_len(&i.original)).sum();
+        let ins_chars: usize = diff_issues.iter().map(|i| char_len(&i.suggestion)).sum();
+        let limit = (orig_len + 1) / 2;
+        if del_chars > limit || ins_chars > limit {
+            return false;
+        }
+    }
+
+    true
+}
+
 pub fn build_diff_issues(original: &str, revised: &str, kind: &str, reason: &str) -> Vec<Issue> {
     if original.is_empty() || revised.is_empty() || original == revised {
         return Vec::new();
@@ -421,6 +537,18 @@ impl AiClient {
         profile_override: Option<&ModelProfile>,
         effort_override: Option<&str>,
     ) -> Result<AiResult, String> {
+        self.call_ai_with_pinyin(text, None, cfg, task, profile_override, effort_override)
+    }
+
+    pub fn call_ai_with_pinyin(
+        &self,
+        text: &str,
+        pinyin: Option<&str>,
+        cfg: &Config,
+        task: &str,
+        profile_override: Option<&ModelProfile>,
+        effort_override: Option<&str>,
+    ) -> Result<AiResult, String> {
         let provider = resolve_provider(cfg, task, profile_override, effort_override);
         if (provider.resolved_api_key.is_empty() && !provider.is_local)
             || provider.api_base.is_empty()
@@ -447,15 +575,24 @@ impl AiClient {
         } else {
             cfg.check_system_prompt.as_str()
         };
-        let user_content = format!(
-            "请{}以下文本：\n{}",
-            if task == "polish" {
-                "润色并检查"
+        let expects_json = sys_prompt.contains("JSON")
+            || sys_prompt.contains("\"issues\"")
+            || sys_prompt.contains("\"polished\"");
+
+        let clean_py = pinyin.map(str::trim).filter(|s| !s.is_empty());
+        let user_content = if task == "polish" {
+            format!("请润色并检查以下文本：\n{text}")
+        } else if expects_json {
+            if let Some(py) = clean_py {
+                format!("请检查以下文本：\n拼音：{py}\n候选：{text}")
             } else {
-                "检查"
-            },
-            text
-        );
+                format!("请检查以下文本：\n{text}")
+            }
+        } else if let Some(py) = clean_py {
+            format!("<pinyin>{py}</pinyin>\n<text>{text}</text>")
+        } else {
+            format!("<text>{text}</text>")
+        };
 
         let sent_effort = if !provider.reasoning_effort.is_empty()
             && provider.reasoning_effort != "default"
@@ -473,9 +610,15 @@ impl AiClient {
                 {"role": "user", "content": user_content},
             ]
         });
-        if let Some(ref ef) = sent_effort {
-            if let Some(obj) = payload.as_object_mut() {
+        if let Some(obj) = payload.as_object_mut() {
+            if let Some(ref ef) = sent_effort {
                 obj.insert("reasoning_effort".to_string(), Value::String(ef.clone()));
+            }
+            // For local non-thinking plain-text calls, cap max_tokens tightly to prevent runaway loops.
+            // For cloud / Gemini endpoints, avoid tight caps because thinking tokens share max_tokens.
+            if !expects_json && provider.is_local && sent_effort.as_deref() == Some("none") {
+                let cap = (char_len(text) * 4).clamp(64, 512) as u64;
+                obj.insert("max_tokens".to_string(), Value::from(cap));
             }
         }
 
@@ -546,18 +689,55 @@ impl AiClient {
             .pointer("/choices/0/message/content")
             .and_then(|v| v.as_str())
             .ok_or_else(|| "API 响应缺少 choices[0].message.content".to_string())?;
-        let parsed = extract_json_object(content)?;
-        let issues = normalize_issues(text, parsed.get("issues"));
-        let polished_raw = parsed
-            .get("polished")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        let polished = if polished_raw.is_empty() {
-            apply_issues(text, &issues, true)
+
+        let (issues, polished) = if expects_json {
+            let parsed = extract_json_object(content)?;
+            let norm = normalize_issues(text, parsed.get("issues"));
+            let polished_raw = parsed
+                .get("polished")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let pol = if polished_raw.is_empty() {
+                apply_issues(text, &norm, true)
+            } else {
+                polished_raw
+            };
+            (norm, pol)
+        } else if let Ok(parsed) = extract_json_object(content) {
+            let norm = normalize_issues(text, parsed.get("issues"));
+            let polished_raw = parsed
+                .get("polished")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let pol = if polished_raw.is_empty() {
+                apply_issues(text, &norm, true)
+            } else {
+                polished_raw
+            };
+            (norm, pol)
         } else {
-            polished_raw
+            let revised = clean_plain_text_output(content, text);
+            if revised.is_empty() {
+                return Err("AI 返回空文本，请重试".to_string());
+            }
+            let kind = if task == "polish" { "润色" } else { "错别字" };
+            let reason = if task == "deep_check" {
+                format!("{} 精校", provider.model)
+            } else if task == "polish" {
+                "AI 润色建议".to_string()
+            } else {
+                format!("{} 纠错", provider.model)
+            };
+            let diff = build_diff_issues(text, &revised, kind, &reason);
+            if task != "polish" && !is_plausible_check_revision(text, &revised, &diff) {
+                (Vec::new(), text.to_string())
+            } else {
+                (diff, revised)
+            }
         };
 
         let mut tags = Vec::new();
@@ -621,5 +801,41 @@ mod tests {
         let raw = "```json\n{\"issues\":[],\"polished\":\"你好\"}\n```";
         let v = extract_json_object(raw).unwrap();
         assert_eq!(v["polished"].as_str(), Some("你好"));
+    }
+
+    #[test]
+    fn test_clean_plain_text_and_diff() {
+        let orig = "更换交代运输机输送带";
+        let cleaned = clean_plain_text_output("<text>更换胶带运输机输送带</text>", orig);
+        assert_eq!(cleaned, "更换胶带运输机输送带");
+        let issues = build_diff_issues(orig, &cleaned, "错别字", "Qwen4 纠错");
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].original, "交代");
+        assert_eq!(issues[0].suggestion, "胶带");
+        assert!(is_plausible_check_revision(orig, &cleaned, &issues));
+        assert_eq!(apply_issues(orig, &issues, true), "更换胶带运输机输送带");
+    }
+
+    #[test]
+    fn test_sanity_guard_rejects_chat_and_english_drift() {
+        let orig = "马斯克在做糟糕的事情";
+        let drift_en = "The sentence \"马斯克在做糟糕的事情\" is grammatically correct but could be more specific.";
+        let diff_en = build_diff_issues(orig, drift_en, "错别字", "Qwen4");
+        assert!(!is_plausible_check_revision(orig, drift_en, &diff_en));
+
+        let q = "请问明天几点开会";
+        let reply = "好的，我已经收到您的信息。";
+        let diff_q = build_diff_issues(q, reply, "错别字", "Qwen4");
+        assert!(!is_plausible_check_revision(q, reply, &diff_q));
+
+        let who = "你是谁";
+        let intro = "我是通义千问，由通义实验室研发的超大规模多模态模型。";
+        let diff_who = build_diff_issues(who, intro, "错别字", "Qwen4");
+        assert!(!is_plausible_check_revision(who, intro, &diff_who));
+
+        let ok_orig = "我在书上摘桃子";
+        let ok_rev = "我在树上摘桃子";
+        let diff_ok = build_diff_issues(ok_orig, ok_rev, "错别字", "Gemini");
+        assert!(is_plausible_check_revision(ok_orig, ok_rev, &diff_ok));
     }
 }

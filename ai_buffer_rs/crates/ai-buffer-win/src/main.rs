@@ -177,10 +177,11 @@ impl AppController {
                 BufferAction::TriggerAi {
                     gen,
                     snapshot,
+                    pinyin,
                     task,
                     ..
                 } => {
-                    self.spawn_ai_worker(gen, snapshot, task);
+                    self.spawn_ai_worker(gen, snapshot, pinyin, task);
                 }
                 BufferAction::CommitText(text) => {
                     self.commit_text_to_target(text);
@@ -208,13 +209,14 @@ impl AppController {
         }
     }
 
-    fn spawn_ai_worker(&self, gen: u64, snapshot: String, task: String) {
+    fn spawn_ai_worker(&self, gen: u64, snapshot: String, pinyin: String, task: String) {
         let client = self.ai_client.clone();
         let cfg = self.cfg.clone();
         let out_q = self.ai_results.clone();
         let hwnd = self.float_win.hwnd as usize;
         thread::spawn(move || {
-            let res = client.call_ai(&snapshot, &cfg, &task, None, None);
+            let py_opt = (!pinyin.is_empty()).then_some(pinyin.as_str());
+            let res = client.call_ai_with_pinyin(&snapshot, py_opt, &cfg, &task, None, None);
             if let Ok(mut g) = out_q.lock() {
                 g.push(AiDonePayload {
                     gen,
